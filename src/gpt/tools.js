@@ -86,6 +86,7 @@ export function createToolbox({ db, embeddings, directory, runSkill = null, medi
       const intent = await decomposeQuery(query, {
         provider,
         currentChatName: chat?.chatName || null,
+        directory,
       }).catch(() => null);
 
       let searchRes = await hybridSearch({

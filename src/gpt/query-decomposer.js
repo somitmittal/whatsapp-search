@@ -70,6 +70,71 @@ function cleanFallbackText(query) {
     .trim();
 }
 
+/** Hinglish / Indian WhatsApp slang → English search variants (sync, free). */
+const HINGLISH_MAP = [
+  [/\b(?:kal)\b/gi, 'yesterday'],
+  [/\b(?:aaj|aj)\b/gi, 'today'],
+  [/\b(?:parso|parson)\b/gi, 'day before yesterday'],
+  [/\b(?:kitna|kitne|kitni|kya\s+rate|kya\s+price)\b/gi, 'how much amount price'],
+  [/\b(?:paisa|paise|rupaye|rupees?|rs\.?|inr)\b/gi, 'amount rs'],
+  [/\b(?:bhej(?:a|i|e|diya|di|do)?|bhej\s+diya|send\s+kar(?:a|o)?)\b/gi, 'sent'],
+  [/\b(?:mila|mili|mil\s+gaya|receive(?:d)?|aaya|ayi)\b/gi, 'received'],
+  [/\b(?:baat|baatein|msg|message)\b/gi, 'message'],
+  [/\b(?:kab|kabhi)\b/gi, 'when'],
+  [/\b(?:kahan|kaha|kidhar)\b/gi, 'where'],
+  [/\b(?:kaun|kon)\b/gi, 'who'],
+  [/\b(?:haan|han|ha)\b/gi, 'yes'],
+  [/\b(?:nahi|nahin|na)\b/gi, 'no'],
+  [/\b(?:jaldi|abhi)\b/gi, 'urgent now'],
+  [/\b(?:bill|invoice)\b/gi, 'bill invoice receipt'],
+];
+
+/**
+ * Add Hinglish → English lexical variants without replacing the original query.
+ * Returns unique strings suitable for hybridSearch lexicalQueries.
+ */
+export function hinglishSearchVariants(query) {
+  const raw = String(query || '').trim();
+  if (!raw) return [];
+  const out = new Set();
+  let rewritten = raw;
+  for (const [re, replacement] of HINGLISH_MAP) {
+    if (re.test(raw)) {
+      rewritten = rewritten.replace(re, replacement);
+      out.add(replacement.replace(/\s+/g, ' ').trim());
+    }
+    // Reset lastIndex for global regexes reused across calls.
+    re.lastIndex = 0;
+  }
+  const normalized = rewritten.replace(/\s+/g, ' ').trim();
+  if (normalized && normalized.toLowerCase() !== raw.toLowerCase()) {
+    out.add(normalized);
+  }
+  // ₹ / Rs amount tokens — help FTS find OCR'd receipts.
+  for (const m of raw.matchAll(/(?:₹|rs\.?\s*)\s*(\d{2,7})/gi)) {
+    out.add(m[1]);
+    out.add(`rs ${m[1]}`);
+    out.add(`₹${m[1]}`);
+  }
+  return [...out].filter(Boolean);
+}
+
+/**
+ * True when heuristic intent is weak enough that a conditional LLM decompose (Tier B) is worth the latency.
+ */
+export function isAmbiguousOrThinIntent(intent, query = '') {
+  const q = String(query || '').trim();
+  const cleaned = String(intent?.cleanedQuery || '').trim();
+  const entities = Array.isArray(intent?.candidateEntities) ? intent.candidateEntities : [];
+  if (entities.length >= 2) return true;
+  if (!cleaned || cleaned.length < 3) return true;
+  const meaningful = extractMeaningfulTokens(cleaned);
+  if (meaningful.length <= 1 && !intent?.modality && !intent?.fileExt) return true;
+  if (/\b(?:someone|somebody|anyone|that\s+guy|that\s+person|the\s+group|some\s+chat)\b/i.test(q)) return true;
+  if (REFERENTIAL_WORDS_RE.test(q) && meaningful.length <= 2 && !intent?.modality) return true;
+  return false;
+}
+
 /**
  * Resolves conversational follow-ups (e.g. "try again", "find again", pronouns "her", "him", "this chat").
  * Production RAG systems contextualize conversational references into a self-contained query before retrieval.
@@ -99,7 +164,7 @@ export function contextualizeQuery(query, { prior = [], scopeChatName = null, sc
     }
   }
 
-  const intent = heuristicDecompose(effective);
+  const intent = heuristicDecompose(effective, { directory });
 
   // If scoped to a known chat, resolve pronouns or context
   if (scopeChatName && !intent.candidateEntities.includes(scopeChatName)) {
@@ -118,8 +183,9 @@ export function contextualizeQuery(query, { prior = [], scopeChatName = null, sc
 
 /**
  * Heuristic intent extractor when LLM provider is offline, slow, or returns malformed data.
+ * Pass `directory` to resolve chat/person names against the roster (Tier A, free).
  */
-export function heuristicDecompose(query) {
+export function heuristicDecompose(query, { directory = null } = {}) {
   const q = String(query || '').trim();
   const cleaned = cleanFallbackText(q);
 
@@ -155,7 +221,12 @@ export function heuristicDecompose(query) {
     lexicalQueries.add(cleaned);
   }
 
-  const candidateEntities = extractEntityCandidates(q);
+  for (const v of hinglishSearchVariants(q)) {
+    lexicalQueries.add(v);
+    semanticQueries.add(v);
+  }
+
+  const candidateEntities = extractEntityCandidates(q, directory);
 
   // Payment / billing / transaction synonym expansions
   if (/\b(?:pay|paid|payment|paying|bill|receipt|transfer|upi|sent\s+money|recharge|transaction|amount|spent|cost)\b/i.test(q)) {
@@ -249,15 +320,87 @@ export function heuristicDecompose(query) {
   };
 }
 
-function extractEntityCandidates(query) {
+const KNOWN_BRAND_RE = /\b(?:bingetown|binge\s+town|amazon|flipkart|zomato|swiggy|sharma|bhaiyao|uber|ola|phonepe|gpay|paytm|bhim)\b/gi;
+const ENTITY_STOP = new Set([
+  ...FOLLOWUP_STOP_WORDS,
+  'image', 'images', 'photo', 'photos', 'pdf', 'document', 'documents', 'file', 'files',
+  'receipt', 'bill', 'invoice', 'latest', 'recent', 'group', 'chat', 'message', 'messages',
+  'today', 'yesterday', 'tomorrow', 'price', 'prices', 'amount', 'payment',
+]);
+
+/**
+ * Extract person/business/group name candidates.
+ * When `directory` is provided, also resolve query tokens / quoted phrases against the chat roster (Tier A).
+ */
+export function extractEntityCandidates(query, directory = null) {
   const candidates = [];
-  const m = String(query).match(/\b(?:bingetown|binge\s+town|amazon|flipkart|zomato|swiggy|sharma|bhaiyao|uber|ola)\b/gi);
-  if (m) {
-    for (const item of m) {
-      const clean = item.trim();
-      if (!candidates.includes(clean)) candidates.push(clean);
+  const push = (v) => {
+    const clean = String(v || '').trim();
+    if (!clean || clean.length < 2) return;
+    if (ENTITY_STOP.has(clean.toLowerCase())) return;
+    if (!candidates.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      candidates.push(clean);
+    }
+  };
+
+  const q = String(query || '');
+  const brands = q.match(KNOWN_BRAND_RE);
+  if (brands) {
+    for (const item of brands) push(item);
+  }
+
+  // Quoted names: "Rahul Traders", 'Site 2'
+  for (const m of q.matchAll(/["'“”]([^"'“”]{2,40})["'“”]/g)) {
+    push(m[1]);
+  }
+
+  // Capitalized multi-word Proper Names (skip sentence-initial single words handled via directory)
+  for (const m of q.matchAll(/\b([A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*){0,3})\b/gu)) {
+    const name = m[1].trim();
+    if (ENTITY_STOP.has(name.toLowerCase())) continue;
+    // Ignore all-caps acronyms of length <= 3 (PDF, UPI) unless directory resolves them
+    if (/^[A-Z]{1,3}$/.test(name)) continue;
+    push(name);
+  }
+
+  if (directory && typeof directory.resolve === 'function') {
+    // Only resolve name-like phrases against the roster.
+    // Do NOT run every lowercase content word through resolve() — that falls through to
+    // message-alias search and leaks unrelated chats (e.g. "dinner" → Family, "heading" → Trading).
+    const nameLike = [];
+    for (const m of q.matchAll(/["'“”]([^"'“”]{2,40})["'“”]/g)) nameLike.push(m[1].trim());
+    for (const m of q.matchAll(/\b([A-Z][\p{L}'’.-]*(?:\s+[A-Z][\p{L}'’.-]*){0,3})\b/gu)) {
+      nameLike.push(m[1].trim());
+    }
+    // Multi-word lowercase spans that look like chat titles ("site 2", "krisumi spa")
+    const tokens = q
+      .replace(/@[\w.+-]+/g, ' ')
+      .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    for (let n = 3; n >= 2; n -= 1) {
+      for (let i = 0; i + n <= tokens.length; i += 1) {
+        const phrase = tokens.slice(i, i + n).join(' ');
+        if (phrase.length < 4) continue;
+        if (phrase.split(/\s+/).every((w) => ENTITY_STOP.has(w.toLowerCase()))) continue;
+        nameLike.push(phrase);
+      }
+    }
+    for (const phrase of nameLike) {
+      if (phrase.length < 2 || ENTITY_STOP.has(phrase.toLowerCase())) continue;
+      try {
+        const hit = directory.resolve(phrase);
+        // Prefer Fuse/title hits: ignore weak alias-only matches for generic words.
+        if (!hit?.chatName) continue;
+        const title = String(hit.chatName).toLowerCase();
+        const needle = phrase.toLowerCase();
+        if (title.includes(needle) || needle.includes(title) || title.split(/\s+/).some((t) => needle.includes(t) && t.length >= 4)) {
+          push(hit.chatName);
+        }
+      } catch { /* ignore */ }
     }
   }
+
   return candidates;
 }
 
@@ -265,7 +408,24 @@ function extractEntityCandidates(query) {
  * Decomposes natural language search query using the active LLM provider.
  * Falls back to deterministic heuristic if provider is unavailable or exceeds timeout.
  */
-export async function decomposeQuery(query, { provider = null, currentChatName = null, timeoutMs = 2500 } = {}) {
+/**
+ * Decide whether to run LLM decompose for this turn.
+ * Tier C → always; Tier B → only when heuristic is ambiguous/thin or first search was empty.
+ */
+export function shouldLlmDecompose(qualityTier, heuristicIntent, query, { thinHits = false } = {}) {
+  const mode = qualityTier?.useLlmDecompose || 'conditional';
+  if (mode === 'always') return true;
+  if (mode === 'never') return false;
+  if (thinHits) return true;
+  return isAmbiguousOrThinIntent(heuristicIntent, query);
+}
+
+export async function decomposeQuery(query, {
+  provider = null,
+  currentChatName = null,
+  timeoutMs = 2500,
+  directory = null,
+} = {}) {
   const rawQuery = String(query || '').trim();
   if (!rawQuery) {
     return {
@@ -280,7 +440,7 @@ export async function decomposeQuery(query, { provider = null, currentChatName =
   }
 
   if (!provider || typeof provider.chat !== 'function') {
-    return heuristicDecompose(rawQuery);
+    return heuristicDecompose(rawQuery, { directory });
   }
 
   const prompt = `You are a search query understanding engine for a WhatsApp archive assistant.
@@ -321,10 +481,10 @@ Respond ONLY with a JSON object in this exact format (no markdown, no explanatio
     const raw = await Promise.race([callPromise, timeoutPromise]);
     const text = String(raw || '').trim();
     const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return heuristicDecompose(rawQuery);
+    if (!jsonMatch) return heuristicDecompose(rawQuery, { directory });
 
     const parsed = JSON.parse(jsonMatch[0]);
-    const fallback = heuristicDecompose(rawQuery);
+    const fallback = heuristicDecompose(rawQuery, { directory });
 
     const lexical = Array.isArray(parsed.lexicalQueries) && parsed.lexicalQueries.length
       ? parsed.lexicalQueries.map(String).filter(Boolean)
@@ -348,6 +508,6 @@ Respond ONLY with a JSON object in this exact format (no markdown, no explanatio
       expandScopeIfEmpty: parsed.expandScopeIfEmpty !== false,
     };
   } catch (err) {
-    return heuristicDecompose(rawQuery);
+    return heuristicDecompose(rawQuery, { directory });
   }
 }

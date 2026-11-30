@@ -23,6 +23,12 @@ const {
   resolveServerEntry,
   assertServerLaunch,
 } = require('./server-launch.cjs');
+const {
+  isMacAdHocSigned,
+  resolveAppBundlePath,
+  resolveDownloadedZip,
+  installAdHocMacUpdate,
+} = require('./mac-adhoc-install.cjs');
 
 const APP_NAME = 'Searchable';
 const APP_ROOT = resolveAppRoot(__dirname);
@@ -368,6 +374,22 @@ function broadcastUpdater(payload) {
   }
 }
 
+function updaterCacheDirs() {
+  const dirs = [];
+  try {
+    dirs.push(path.join(app.getPath('cache'), `${app.getName()}-updater`));
+  } catch { /* ignore */ }
+  try {
+    dirs.push(path.join(app.getPath('cache'), 'whatsapp-gpt-updater'));
+  } catch { /* ignore */ }
+  return dirs;
+}
+
+function sameUpdateVersion(a, b) {
+  if (a == null || b == null) return false;
+  return String(a) === String(b);
+}
+
 /**
  * In-app updates from GitHub Releases (same repo as desktop artifacts).
  * Requires zip (mac) / nsis (win) / AppImage (linux) + latest*.yml on the release.
@@ -391,10 +413,26 @@ function setupAutoUpdater() {
       const result = await autoUpdaterRef.checkForUpdates();
       const updateInfo = result?.updateInfo || null;
       const isUpdateAvailable = result?.isUpdateAvailable === true;
+      const downloadedVersion = updateDownloadedInfo?.version;
+      // Already downloaded this (or any) update — keep "restart to install", don't re-offer Download.
+      if (
+        updateDownloadedInfo
+        && isUpdateAvailable
+        && (!updateInfo?.version || sameUpdateVersion(updateInfo.version, downloadedVersion))
+      ) {
+        broadcastUpdater({ status: 'downloaded', version: downloadedVersion || updateInfo?.version });
+        return {
+          ok: true,
+          isUpdateAvailable: true,
+          alreadyDownloaded: true,
+          updateInfo: updateInfo || updateDownloadedInfo,
+        };
+      }
       if (!isUpdateAvailable) {
+        updateDownloadedInfo = null;
         broadcastUpdater({ status: 'up-to-date', version: app.getVersion() });
       }
-      return { ok: true, isUpdateAvailable, updateInfo };
+      return { ok: true, isUpdateAvailable, alreadyDownloaded: false, updateInfo };
     } catch (err) {
       const message = err?.message || String(err);
       broadcastUpdater({ status: 'error', message });
@@ -406,6 +444,10 @@ function setupAutoUpdater() {
       return { ok: false, error: 'Updater is not available in this build.' };
     }
     try {
+      if (updateDownloadedInfo) {
+        broadcastUpdater({ status: 'downloaded', version: updateDownloadedInfo.version });
+        return { ok: true, alreadyDownloaded: true };
+      }
       // electron-updater requires a prior check that set updateInfoAndProvider.
       if (!autoUpdaterRef.updateInfoAndProvider) {
         const result = await autoUpdaterRef.checkForUpdates();
@@ -427,12 +469,45 @@ function setupAutoUpdater() {
     if (!autoUpdaterRef || !updateDownloadedInfo) {
       return { ok: false, error: 'No update downloaded yet. Download it first from Settings → Updates.' };
     }
+
+    // Ad-hoc mac builds cannot use ShipIt (cdhash designated requirement). Swap the .app ourselves.
+    if (process.platform === 'darwin') {
+      const appBundlePath = resolveAppBundlePath(process.execPath);
+      if (isMacAdHocSigned(appBundlePath)) {
+        try {
+          const zipPath = resolveDownloadedZip(autoUpdaterRef, updaterCacheDirs());
+          if (!zipPath) {
+            return {
+              ok: false,
+              error: 'Downloaded update zip not found. Download the update again, or install the latest DMG from Releases.',
+            };
+          }
+          installAdHocMacUpdate({
+            zipPath,
+            appBundlePath,
+            productAppName: `${APP_NAME}.app`,
+            pid: process.pid,
+          });
+          setImmediate(() => {
+            try { app.quit(); } catch (err) {
+              console.warn('[Desktop] quit after ad-hoc install:', err?.message || err);
+            }
+          });
+          return { ok: true, method: 'adhoc-replace' };
+        } catch (err) {
+          const message = err?.message || String(err);
+          broadcastUpdater({ status: 'error', message });
+          return { ok: false, error: message };
+        }
+      }
+    }
+
     setImmediate(() => {
       try { autoUpdaterRef.quitAndInstall(false, true); } catch (err) {
         console.warn('[Desktop] quitAndInstall:', err?.message || err);
       }
     });
-    return { ok: true };
+    return { ok: true, method: 'squirrel' };
   });
 
   if (!app.isPackaged) return;
@@ -451,7 +526,17 @@ function setupAutoUpdater() {
   autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.on('error', (err) => {
     const message = err?.message || String(err);
+    // ShipIt signature failures are expected on ad-hoc builds if something still hits native updater.
     console.warn('[Desktop] updater:', message);
+    if (updateDownloadedInfo && /code failed to satisfy specified code requirement/i.test(message)) {
+      broadcastUpdater({
+        status: 'downloaded',
+        version: updateDownloadedInfo.version,
+        message:
+          'Automatic install hit a macOS signature check (ad-hoc builds). Click Restart & install — Searchable will replace the app without ShipIt.',
+      });
+      return;
+    }
     broadcastUpdater({ status: 'error', message });
   });
   autoUpdater.on('checking-for-update', () => {
@@ -459,9 +544,14 @@ function setupAutoUpdater() {
   });
   autoUpdater.on('update-available', (info) => {
     console.log('[Desktop] update available:', info?.version);
+    if (updateDownloadedInfo && sameUpdateVersion(updateDownloadedInfo.version, info?.version)) {
+      broadcastUpdater({ status: 'downloaded', version: info?.version });
+      return;
+    }
     broadcastUpdater({ status: 'available', version: info?.version });
   });
   autoUpdater.on('update-not-available', () => {
+    updateDownloadedInfo = null;
     broadcastUpdater({ status: 'up-to-date', version: app.getVersion() });
   });
   autoUpdater.on('download-progress', (p) => {
@@ -474,9 +564,11 @@ function setupAutoUpdater() {
   });
 
   const runCheck = () => {
+    // Don't clobber "downloaded / restart to install" with a background re-check.
+    if (updateDownloadedInfo) return;
     autoUpdater.checkForUpdates().catch((err) => {
       console.warn('[Desktop] checkForUpdates:', err?.message || err);
-      broadcastUpdater({ status: 'error', message: err?.message || String(err) });
+      broadcastUpdater({ status: 'error', message: err?.message || err });
     });
   };
   setTimeout(runCheck, 12_000);

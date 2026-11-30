@@ -52,7 +52,8 @@ function paintStatus(root, payload = {}) {
     downloading: payload.percent != null
       ? `Downloading update… ${Math.round(payload.percent)}%`
       : 'Downloading update…',
-    downloaded: `Update ${payload.version || ''} downloaded. Restart to install when you're ready.`,
+    downloaded: payload.message
+      || `Update ${payload.version || ''} downloaded. Restart to install when you're ready.`,
     error: payload.message
       ? `Could not update: ${payload.message}`
       : 'Could not check for updates. Use “Open releases” to download manually.',
@@ -104,8 +105,14 @@ function wireRoot(root) {
         paintStatus(root, { status: 'error', message: res?.error || 'Check failed' });
         return;
       }
-      // updateInfo is always set (latest release metadata); only isUpdateAvailable means newer than installed.
-      if (res.isUpdateAvailable && res.updateInfo?.version) {
+      // Prefer already-downloaded state so Check doesn't flip back to "Download update".
+      if (res.alreadyDownloaded) {
+        paintStatus(root, {
+          status: 'downloaded',
+          version: res.updateInfo?.version,
+        });
+      } else if (res.isUpdateAvailable && res.updateInfo?.version) {
+        // updateInfo is always set (latest release metadata); only isUpdateAvailable means newer than installed.
         paintStatus(root, { status: 'available', version: res.updateInfo.version });
       } else {
         paintStatus(root, {
@@ -124,6 +131,10 @@ function wireRoot(root) {
       const res = await window.desktopApp.downloadUpdate?.();
       if (!res?.ok) {
         paintStatus(root, { status: 'error', message: res?.error || 'Download failed' });
+        return;
+      }
+      if (res.alreadyDownloaded) {
+        paintStatus(root, { status: 'downloaded', version: res.updateInfo?.version });
       }
       // Progress / downloaded events refine status.
     } catch (err) {

@@ -88,4 +88,14 @@ Do **not** add `--options runtime` unless you also sign with `build/entitlements
 
 If Gatekeeper still blocks: right-click the app → **Open**.
 
+### In-app updates on ad-hoc mac builds
+
+Apple’s Squirrel.Mac / ShipIt updater validates updates against the running app’s **designated requirement**. Ad-hoc apps get `designated => cdhash H"…"`, which only matches that exact binary — so every new version fails with:
+
+`code failed to satisfy specified code requirement(s)`
+
+Searchable therefore installs mac updates by extracting the downloaded zip and replacing `Searchable.app` (then re-ad-hoc-signing), instead of calling ShipIt. Developer ID–signed builds can still use the normal Squirrel path.
+
+Until you ship a build that includes that installer, users stuck on an older ad-hoc build should install once from the DMG using the commands above.
+
 For distribution beyond friends/family, add Apple Developer ID signing + notarization later (`hardenedRuntime: true`, real `identity`, entitlements, notarize).

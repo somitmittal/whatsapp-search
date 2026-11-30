@@ -4,9 +4,11 @@ import {
   UNGROUNDED_NOTICE,
   NO_GROUNDED_ANSWER,
   dropUnsupportedMessageQuotes,
+  verifyCitedClaims,
 } from '../search/grounding.js';
 import { GPT_LIMITS } from './limits.js';
 import { messageBody } from './retrieval.js';
+import { resolveQualityTier } from './quality-tier.js';
 
 const CALL_RE = /^\s*(?:Tools\s+)?CALL\s+(\{.*\})\s*$/i;
 const REF_RE = /\[m(\d+)\]/g;
@@ -149,12 +151,12 @@ function describeCall({ name, args }) {
  * Streams one model step. Text that starts like a tool call is held back so the user
  * never sees raw CALL lines; ordinary prose streams token by token.
  */
-async function streamStep(provider, messages, { emit, signal }) {
+async function streamStep(provider, messages, { emit, signal, maxTokens = GPT_LIMITS.answerTokens }) {
   let buf = '';
   let mode = null;
   try {
     const text = await streamChat(provider, messages, {
-      maxTokens: GPT_LIMITS.answerTokens,
+      maxTokens,
       temperature: 0.2,
       signal,
     }, (delta) => {
@@ -191,6 +193,10 @@ export async function runAgent({
   const register = (rows) => { for (const m of rows || []) if (m?.id != null) sources.set(m.id, m); };
   register(ctx.prefetched);
 
+  const qualityTier = ctx?.qualityTier || resolveQualityTier(provider);
+  const maxSteps = Number.isFinite(ctx?.maxSteps) ? ctx.maxSteps : GPT_LIMITS.maxSteps;
+  const answerTokens = Number.isFinite(ctx?.answerTokens) ? ctx.answerTokens : GPT_LIMITS.answerTokens;
+
   const messages = [
     { role: 'system', content: system },
     ...history,
@@ -204,13 +210,13 @@ export async function runAgent({
   let answer = '';
   let prevCallSig = '';
   const seenCallSigs = new Set();
-  for (let step = 0; step <= GPT_LIMITS.maxSteps; step++) {
+  for (let step = 0; step <= maxSteps; step++) {
     if (signal?.aborted) throw new AbortedError();
-    const last = step === GPT_LIMITS.maxSteps;
+    const last = step === maxSteps;
     if (last) messages.push({ role: 'user', content: 'Tool budget used up. Answer now from what you have — no CALL lines.' });
     if (step > 0) emit?.({ type: 'status', text: 'Writing the answer…' });
 
-    const { text, streamed } = await streamStep(provider, messages, { emit, signal });
+    const { text, streamed } = await streamStep(provider, messages, { emit, signal, maxTokens: answerTokens });
     const calls = (last || ctx?.isFollowUpTransform || ctx?.singlePass) ? [] : parseToolCalls(text);
     const callSig = JSON.stringify(calls);
     if (calls.length && (callSig === prevCallSig || seenCallSigs.has(callSig))) {
@@ -272,12 +278,71 @@ export async function runAgent({
   const sourceText = [chatNames, ...transcriptParts, historyText, ...[...sources.values()].map(messageBody)].join('\n');
   const textsById = new Map([...sources.entries()].map(([id, m]) => [id, messageBody(m)]));
   const quoted = dropUnsupportedMessageQuotes(answer, textsById);
-  const grounded = enforceGroundedAnswer(quoted.text, sourceText, userQueries);
-  const removed = [...quoted.removed, ...grounded.removed];
+  // Tier B (and C): rule-based cited-claim overlap check — no extra LLM latency.
+  const claimChecked = (qualityTier.ruleClaimVerify !== false)
+    ? verifyCitedClaims(quoted.text, textsById)
+    : { text: quoted.text, removed: [] };
+  const grounded = enforceGroundedAnswer(claimChecked.text, sourceText, userQueries);
+  let removed = [...quoted.removed, ...claimChecked.removed, ...grounded.removed];
   if (removed.length) {
     console.log(`[GPT] Dropped ${removed.length} ungrounded fragment(s): ${removed.slice(0, 5).join(' | ')}`);
   }
   let finalAnswer = grounded.text;
+
+  // Tier C: optional LLM verify/rewrite pass against cited evidence.
+  if (
+    qualityTier.useLlmVerify
+    && finalAnswer
+    && finalAnswer !== NO_GROUNDED_ANSWER
+    && typeof provider?.chat === 'function'
+    && sources.size > 0
+    && !signal?.aborted
+  ) {
+    try {
+      emit?.({ type: 'status', text: 'Verifying answer against messages…' });
+      const evidence = [...sources.values()]
+        .slice(0, 12)
+        .map((m) => `[m${m.id}] ${messageBody(m)}`.slice(0, 280))
+        .join('\n');
+      const verified = await Promise.race([
+        provider.chat(
+          [
+            {
+              role: 'system',
+              content:
+                'You verify WhatsApp archive answers. Keep only claims supported by the evidence. '
+                + 'Preserve [m123] citations that match. Do not invent facts. '
+                + 'If the draft is already correct, return it unchanged. Output the final answer only.',
+            },
+            {
+              role: 'user',
+              content: `Question: ${query}\n\nEvidence:\n${evidence}\n\nDraft answer:\n${finalAnswer}`,
+            },
+          ],
+          { maxTokens: Math.min(answerTokens, 1200), temperature: 0 },
+        ),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('verify timeout')), 8000)),
+      ]);
+      const cleaned = stripToolCallLines(String(verified || '').trim());
+      if (cleaned && /[\p{L}\p{N}]/u.test(cleaned) && cleaned.length >= 8) {
+        // Re-ground the verified text so the verifier cannot reintroduce hallucinations.
+        const reQuoted = dropUnsupportedMessageQuotes(cleaned, textsById);
+        const reClaims = verifyCitedClaims(reQuoted.text, textsById);
+        const reGrounded = enforceGroundedAnswer(reClaims.text, sourceText, userQueries);
+        if (reGrounded.text && reGrounded.text !== NO_GROUNDED_ANSWER) {
+          const before = finalAnswer;
+          finalAnswer = reGrounded.text;
+          removed.push(...reQuoted.removed, ...reClaims.removed, ...reGrounded.removed);
+          if (finalAnswer !== before) {
+            emit?.({ type: 'reset' });
+            emit?.({ type: 'delta', text: finalAnswer });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[GPT] Tier C verify skipped:', err?.message || err);
+    }
+  }
   const isNegativeOrMeta = /\b(?:no\s+(?:messages?|mentions?|results?|records?|chats?|details?)|zero\s+matches|not\s+found|could\s*(?:n't|not)\s+find|couldn't\s+find|don't\s+see|did\s+not\s+find|didn't\s+find|never\s+(?:messaged|mentioned|sent)|none\s+found|nothing\s+found|no\s+relevant|does\s+not\s+exist|if\s+you\s+need|you'd\s+need|you\s+would\s+need|which\s+chat|which\s+person|should\s+i\s+look)\b/i.test(finalAnswer);
   if (!/[\p{L}\p{N}]/u.test(finalAnswer)) {
     finalAnswer = NO_GROUNDED_ANSWER;

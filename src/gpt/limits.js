@@ -2,7 +2,13 @@
  * Budgets for the WhatsApp GPT harness. Values that mirror SmartSearch reuse its constants
  * (synthesis caps were already tuned for small local models); the rest are env-overridable
  * starting points until we have latency / token telemetry per provider.
+ *
+ * Quality tiers (see quality-tier.js):
+ *   A+B local/small → tight budgets, fast TTFT
+ *   C cloud/large → roomier context, more tool steps, wider neighbors
  */
+import { resolveQualityTier } from './quality-tier.js';
+
 function envNum(name, fallback) {
   const n = Number(process.env[name]);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -34,10 +40,22 @@ export const GPT_LIMITS = Object.freeze({
   historyTokens: envNum('GPT_HISTORY_TOKENS', 2500),
   /** Messages on each side of a search hit, so replies like "ok done" keep their question. */
   neighborRadius: envNum('GPT_NEIGHBOR_RADIUS', 2),
+  /** Wider window around top hit when chat-scoped (Tier A, SQLite only). */
+  scopedWindowRadius: envNum('GPT_SCOPED_WINDOW_RADIUS', 10),
   /** Chat directory cache for name → chat resolution. */
   directoryTtlMs: envNum('GPT_DIRECTORY_TTL_MS', 60_000),
   /** Runtime Harness: supervisor guidance on empty tool results */
   supervisorNudge: envBool('GPT_SUPERVISOR_NUDGE', true),
+
+  /** Tier C overrides (cloud / large local). */
+  tierC: Object.freeze({
+    maxSteps: envNum('GPT_TIER_C_MAX_STEPS', 6),
+    contextTokens: envNum('GPT_TIER_C_CONTEXT_TOKENS', 9000),
+    historyTokens: envNum('GPT_TIER_C_HISTORY_TOKENS', 3500),
+    neighborRadius: envNum('GPT_TIER_C_NEIGHBOR_RADIUS', 4),
+    scopedWindowRadius: envNum('GPT_TIER_C_SCOPED_WINDOW_RADIUS', 16),
+    answerTokens: envNum('GPT_TIER_C_ANSWER_TOKENS', 2000),
+  }),
 });
 
 /** ~4 chars per token (OpenAI rule of thumb); good enough for budget packing. */
@@ -49,22 +67,39 @@ export function estimateTokens(text) {
  * Provider-aware context/history token budgets.
  * Prevents local Ollama models (often configured with num_ctx 2048-4096) from
  * overflowing their context window and evicting system/scope instructions.
+ * Tier C (cloud/large) gets roomier defaults.
  */
 export function budgetsForProvider(provider, db = null) {
+  const tier = resolveQualityTier(provider);
+  const isTierC = tier.letter === 'C';
+
   if (provider?.name !== 'ollama') {
     return {
-      contextTokens: GPT_LIMITS.contextTokens,
-      historyTokens: GPT_LIMITS.historyTokens,
+      contextTokens: isTierC ? GPT_LIMITS.tierC.contextTokens : GPT_LIMITS.contextTokens,
+      historyTokens: isTierC ? GPT_LIMITS.tierC.historyTokens : GPT_LIMITS.historyTokens,
       compactPrompt: false,
+      maxSteps: isTierC ? GPT_LIMITS.tierC.maxSteps : GPT_LIMITS.maxSteps,
+      neighborRadius: isTierC ? GPT_LIMITS.tierC.neighborRadius : GPT_LIMITS.neighborRadius,
+      scopedWindowRadius: isTierC ? GPT_LIMITS.tierC.scopedWindowRadius : GPT_LIMITS.scopedWindowRadius,
+      answerTokens: isTierC ? GPT_LIMITS.tierC.answerTokens : GPT_LIMITS.answerTokens,
+      qualityTier: tier,
     };
   }
+
   const rawCtx = Number(db?.getSetting?.('ollama_num_ctx')) || 2048;
   const numCtx = Math.max(1536, rawCtx);
-  const contextTokens = Math.min(GPT_LIMITS.contextTokens, Math.max(900, Math.floor(numCtx * 0.45)));
-  const historyTokens = Math.min(GPT_LIMITS.historyTokens, Math.max(450, Math.floor(numCtx * 0.2)));
+  const baseContext = isTierC ? GPT_LIMITS.tierC.contextTokens : GPT_LIMITS.contextTokens;
+  const baseHistory = isTierC ? GPT_LIMITS.tierC.historyTokens : GPT_LIMITS.historyTokens;
+  const contextTokens = Math.min(baseContext, Math.max(900, Math.floor(numCtx * (isTierC ? 0.55 : 0.45))));
+  const historyTokens = Math.min(baseHistory, Math.max(450, Math.floor(numCtx * (isTierC ? 0.25 : 0.2))));
   return {
     contextTokens,
     historyTokens,
-    compactPrompt: numCtx <= 4096,
+    compactPrompt: !isTierC && numCtx <= 4096,
+    maxSteps: isTierC ? GPT_LIMITS.tierC.maxSteps : GPT_LIMITS.maxSteps,
+    neighborRadius: isTierC ? GPT_LIMITS.tierC.neighborRadius : GPT_LIMITS.neighborRadius,
+    scopedWindowRadius: isTierC ? GPT_LIMITS.tierC.scopedWindowRadius : GPT_LIMITS.scopedWindowRadius,
+    answerTokens: isTierC ? GPT_LIMITS.tierC.answerTokens : GPT_LIMITS.answerTokens,
+    qualityTier: tier,
   };
 }

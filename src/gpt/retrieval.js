@@ -224,6 +224,7 @@ export async function hybridSearch({
   limit = 20,
   mediaIndexService = null,
   intent = null,
+  neighborRadius = GPT_LIMITS.neighborRadius,
 }) {
   const k = Math.max(limit * 2, 10);
   const ranged = startTs != null || endTs != null;
@@ -463,10 +464,11 @@ export async function hybridSearch({
   const directHitIds = new Set(ranked.map((h) => h?.id));
   const dedupeNeighborText = new Set();
 
+  const radius = Number.isFinite(neighborRadius) ? neighborRadius : GPT_LIMITS.neighborRadius;
   for (const hit of ranked) {
     if (seen.has(hit.id)) continue;
-    const around = GPT_LIMITS.neighborRadius
-      ? db.getChatNeighbors(hit.chatJid, hit.timestamp, hit.id, GPT_LIMITS.neighborRadius)
+    const around = radius
+      ? db.getChatNeighbors(hit.chatJid, hit.timestamp, hit.id, radius)
       : [];
     for (const m of [hit, ...around]) {
       if (seen.has(m.id)) continue;

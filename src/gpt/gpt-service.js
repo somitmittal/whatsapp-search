@@ -26,6 +26,7 @@ import {
 } from '../skills/catalog.js';
 import { createSkillRunner, skillPromptBlock } from '../skills/skill-runner.js';
 import { contextualizeQuery } from './query-decomposer.js';
+import { resolveQualityTier } from './quality-tier.js';
 import { parseSkillInvocation, skillCommand } from '../skills/parse-invocation.js';
 import { naturalExpenseSkillCommand } from '../skills/expense-inputs.js';
 import { SYSTEM_SKILLS } from '../skills/system-skills.js';
@@ -318,6 +319,7 @@ export default class GptService {
     // Only inject comparisons for chats in scope this turn — not the thread home by default
     // when the user @mentioned other sites.
     const expenseHistory = expenseHistoryBlocks(prior, { chatJids: scopeJids });
+    const qualityTier = resolveQualityTier(provider);
     const contextualized = contextualizeQuery(text, {
       prior,
       scopeChatName,
@@ -401,8 +403,11 @@ export default class GptService {
         priorSourceJids,
         priorCitedMessages,
         focusPriorOnly,
+        qualityTier,
       }),
     ]);
+    // Prefetch may have upgraded intent via Tier B/C LLM decompose.
+    const turnIntent = pre?.intent || contextualized.intent;
     const wantsWeb = detectWebSearchIntent(text) || detectWebSearchIntent(effectiveQuery);
     let webSearchBlock = '';
     let webSearchPayload = null;
@@ -440,7 +445,7 @@ export default class GptService {
     if (pre.messages.length) {
       const chats = new Set(pre.messages.map((m) => m.chatJid)).size;
       emit({ type: 'tool', text: `Pulled ${pre.messages.length} relevant messages from ${chats} chat${chats === 1 ? '' : 's'}${pre.range ? ` (${pre.range.label})` : ''}` });
-      if (contextualized.intent?.modality || contextualized.intent?.fileExt) {
+      if (turnIntent?.modality || turnIntent?.fileExt) {
         const previewMedia = pre.messages
           .filter((m) => m && (m.mediaType || m.hasMediaFile || m.mediaPath))
           .slice(0, 4);
@@ -452,7 +457,7 @@ export default class GptService {
         }
       }
     }
-    status('Thinking…');
+    status(qualityTier.letter === 'C' ? 'Thinking (deep)…' : 'Thinking…');
 
     const { messages: history } = buildHistory(prior, memory, budgets.historyTokens);
     const defaultChat = turnPins[0] || null;
@@ -475,7 +480,7 @@ export default class GptService {
       : contextualized.isFollowUp
         ? `${text} (Checking for: "${effectiveQuery}")${mentionHint}${webHint}`
         : `${text}${mentionHint}${webHint}`;
-    const hasDirectMediaHits = Boolean(contextualized.intent?.modality || contextualized.intent?.fileExt)
+    const hasDirectMediaHits = Boolean(turnIntent?.modality || turnIntent?.fileExt)
       && pre.messages.filter((m) => m && (m.mediaType || m.hasMediaFile || m.mediaPath)).length >= 2;
     const singlePass = Boolean(
       hasDirectMediaHits
@@ -492,6 +497,7 @@ export default class GptService {
         compact: budgets.compactPrompt,
         includeGlobalMemory: scopeJids.length === 0,
         memoryQuery: effectiveQuery || text,
+        intent: turnIntent,
       }),
       history,
       contextText,
@@ -506,9 +512,12 @@ export default class GptService {
         resolveProvider: resolveExpenseProvider,
         prefetched: pre.messages,
         directory: this.directory,
-        intent: contextualized.intent,
+        intent: turnIntent,
         singlePass,
         contextTokens: budgets.contextTokens,
+        maxSteps: budgets.maxSteps,
+        answerTokens: budgets.answerTokens,
+        qualityTier,
         isFollowUpTransform,
         webSearchPrefetched: wantsWeb,
       },

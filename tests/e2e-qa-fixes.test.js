@@ -38,15 +38,18 @@ describe('E2E QA fixes', () => {
     expect(isFollowUpTransformQuery('what services and charges are discussed here?')).toBe(false);
   });
 
-  test('budgetsForProvider scales down for local Ollama and keeps full budget for cloud', () => {
+  test('budgetsForProvider scales down for local Ollama and gives Tier C room for cloud', () => {
     const mockDb = { getSetting: (k) => (k === 'ollama_num_ctx' ? '2048' : '') };
     const local = budgetsForProvider({ name: 'ollama', model: 'llama3.2:3b' }, mockDb);
     expect(local.contextTokens).toBeLessThan(GPT_LIMITS.contextTokens);
     expect(local.compactPrompt).toBe(true);
+    expect(local.qualityTier.letter).toBe('B');
 
     const cloud = budgetsForProvider({ name: 'groq', model: 'llama-3.3-70b-versatile' }, mockDb);
-    expect(cloud.contextTokens).toBe(GPT_LIMITS.contextTokens);
+    expect(cloud.contextTokens).toBe(GPT_LIMITS.tierC.contextTokens);
     expect(cloud.compactPrompt).toBe(false);
+    expect(cloud.qualityTier.letter).toBe('C');
+    expect(cloud.maxSteps).toBeGreaterThan(local.maxSteps);
   });
 
   test('Option A auto-memory ignores ordinary chat Q&A and rejects prose fallback', async () => {

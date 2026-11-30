@@ -9,7 +9,12 @@ import {
   isBroadQuery,
   packMessages,
 } from './retrieval.js';
-import { decomposeQuery, heuristicDecompose } from './query-decomposer.js';
+import {
+  decomposeQuery,
+  heuristicDecompose,
+  shouldLlmDecompose,
+} from './query-decomposer.js';
+import { resolveQualityTier } from './quality-tier.js';
 import { TOOL_SPECS } from './tools.js';
 
 export function isFollowUpTransformQuery(query) {
@@ -19,6 +24,10 @@ export function isFollowUpTransformQuery(query) {
     || /^(?:in\s+\d+\s+(?:bullets?|points?|lines?|sentences?)|make\s+it\s+(?:shorter|concise|a\s+table|bullets?)|tldr|tl;dr)[.!?\s]*$/i.test(q);
 }
 
+/**
+ * Intent-gated system prompt (Tier A): keep the must-obey core short for small models;
+ * only inject domain essays (UPI OCR, salon, reconcile) when the query needs them.
+ */
 export function buildSystemPrompt({
   db,
   businessContext = false,
@@ -27,6 +36,9 @@ export function buildSystemPrompt({
   compact = false,
   includeGlobalMemory = true,
   memoryQuery = '',
+  intent = null,
+  includePaymentOcr = null,
+  includeDocumentHint = null,
 } = {}) {
   const smb = businessContext ? synthesisSystemAddon(getSmbProfileFromDb(db)) : '';
   const businessName = businessContext ? String(db.getSetting?.('smb_business_name') || '').trim() : '';
@@ -34,6 +46,16 @@ export function buildSystemPrompt({
   const today = now.toLocaleDateString('en-CA');
   const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
   const tools = TOOL_SPECS.map((t) => `- ${t.name} ${t.args} — ${t.about}`).join('\n');
+  const q = String(memoryQuery || '');
+  const wantsPayment = includePaymentOcr ?? /\b(?:pay|paid|payment|upi|receipt|₹|rs\.?|amount|transfer|phonepe|gpay|paytm)\b/i.test(q);
+  const wantsDocs = includeDocumentHint ?? Boolean(
+    intent?.modality === 'document'
+    || intent?.fileExt
+    || /\b(?:pdf|menu|rate\s*card|brochure|document|invoice|policy|t\s*&?\s*c)\b/i.test(q),
+  );
+  const wantsMedia = Boolean(intent?.modality || intent?.fileExt)
+    || /\b(?:image|photo|screenshot|receipt|pdf|document|video|voice)\b/i.test(q);
+
   if (compact) {
     return [
       'You are WhatsApp GPT, an assistant over the user\'s WhatsApp archive.',
@@ -45,10 +67,15 @@ export function buildSystemPrompt({
         'Messages appear as "[m123] date · sender: text" under "## Chat name". Media includes OCR text/filenames.',
         'Cite supporting messages with [m123] right after each claim. Never invent [m...] handles.',
         'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
-        'For PDFs/menus/documents in context, CALL inspect_document on the message handle to read full text.',
+        ...(wantsDocs ? [
+          'For PDFs/menus/documents in context, CALL inspect_document on the message handle to read full text.',
+        ] : []),
         'When scoped to a chat, stay strictly within that chat. Honor exact user format requests (e.g. "3 bullets", "table").',
         ...(includeReconcileHint || businessContext ? [
           'For expense reconciliation, CALL reconcile (never invent numbers).',
+        ] : []),
+        ...(wantsPayment ? [
+          'UPI OCR: "F284" / leading duplicate "2" on receipts often means ₹284 — state the true ₹ amount.',
         ] : []),
         'TOOLS: only if context is insufficient, reply with ONLY CALL lines: CALL {"tool":"search","args":{"query":"...","chat":"..."}}',
         'If the user asks to search the web / google / look online (or says the answer is not in chat), CALL web_search before answering. Never pretend you searched.',
@@ -67,14 +94,20 @@ export function buildSystemPrompt({
       'CONTEXT: WhatsApp messages are given as lines "[m123] date · sender: text" grouped under "## Chat name".',
       'Media messages (images, screenshots, UPI receipts, bills, PDFs) include offline OCR text, filenames, and tags such as [image] or [document].',
       'ARCHIVE & FILE ACCESS: You have complete, direct access to the user\'s WhatsApp archive, including all messages, media, photos, documents, and PDFs. When messages or media are present in context, use them directly. NEVER state that you cannot access files, browse attachments, or read PDFs.',
-      'DOCUMENT INSPECTION & MENUS: When messages in context or search results contain PDFs, brochures, menus, rate cards, or documents (e.g. `[m123] ... .pdf`), use `inspect_document` (e.g. CALL {"tool":"inspect_document","args":{"message":"m123"}}) to read their full text, pricing tables, and service lists directly rather than telling the user to open the document manually.',
-      'When the user asks to find or search for images, receipts, payment screenshots, bills, or documents (e.g. "search for the image where I sent 100Rs", "find latest pdf", "find payment screenshot"), use `search` to look for keywords, filenames, amounts, names, or UPI details if not already in context.',
-      'MEDIA & CITATIONS: When an answer is supported by media (photos, menus, posters, documents, PDFs) or when a sender posted both text and media, cite both the message and the media handle (e.g. [m123]) so the user can see and open the media card directly in their results.',
+      ...(wantsDocs ? [
+        'DOCUMENT INSPECTION & MENUS: When messages in context or search results contain PDFs, brochures, menus, rate cards, or documents (e.g. `[m123] ... .pdf`), use `inspect_document` (e.g. CALL {"tool":"inspect_document","args":{"message":"m123"}}) to read their full text, pricing tables, and service lists directly rather than telling the user to open the document manually.',
+      ] : []),
+      ...(wantsMedia ? [
+        'When the user asks to find or search for images, receipts, payment screenshots, bills, or documents, use `search` for keywords, filenames, amounts, names, or UPI details if not already in context.',
+        'MEDIA & CITATIONS: When an answer is supported by media, cite the media handle (e.g. [m123]) so the media card is shown.',
+      ] : []),
       'Cite the messages you rely on with their handle, e.g. [m123], right after the claim. Never invent handles.',
       'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
-      'PAYMENT RECEIPTS & AMOUNTS: In Indian UPI payment screenshots (PhonePe, GPay, Paytm, BHIM, Bank transfers), OCR text sometimes misreads the rupee symbol `₹` as "F", "2", or "{" (for example "F284" or "2284" for ₹284). When you see "F<digits>" or a leading "2" that duplicates a smaller amount on a UPI receipt, recognize that the true amount is the actual amount without the OCR-misread rupee symbol (e.g. ₹284, not ₹2284). Always state the exact confirmed amount with ₹.',
-      'CLEAN OUTPUT: Never output bare file extensions like "jpg" or "png" as standalone lines or sentences in your response. When referencing an image or receipt, refer to it naturally (e.g. "the payment receipt [m123]").',
-      'SITUATIONAL CONVERSATION GROUNDING: When an "# Active conversation in <Chat>" section is present, it contains the most recent messages in the current thread. Questions about current plans, destinations, meeting spots, departures, arrivals, confirmations, or recent statements (e.g. "where are we heading?", "where are we meeting?", "did you leave?", "what time?", "what did they say?") MUST be answered directly from this active conversation horizon. Do NOT execute keyword searches across the archive for conversational verbs like "heading", "leaving", "meeting", or "going" when the answer is in the recent discussion.',
+      ...(wantsPayment ? [
+        'PAYMENT RECEIPTS & AMOUNTS: In Indian UPI payment screenshots (PhonePe, GPay, Paytm, BHIM, Bank transfers), OCR text sometimes misreads the rupee symbol `₹` as "F", "2", or "{" (for example "F284" or "2284" for ₹284). When you see "F<digits>" or a leading "2" that duplicates a smaller amount on a UPI receipt, recognize that the true amount is the actual amount without the OCR-misread rupee symbol (e.g. ₹284, not ₹2284). Always state the exact confirmed amount with ₹.',
+      ] : []),
+      'CLEAN OUTPUT: Never output bare file extensions like "jpg" or "png" as standalone lines. Refer to media naturally (e.g. "the payment receipt [m123]").',
+      'SITUATIONAL CONVERSATION GROUNDING: When an "# Active conversation in <Chat>" section is present, answer plans/meeting/time questions from that horizon — do not archive-keyword-search verbs like "heading" or "meeting".',
       'When scoped to a chat, stay strictly within that conversation and do not cite or bring in messages from unrelated contacts.',
       '@mentions on the current user message set which chats are in scope for this turn only.',
       'When no chat is @mentioned, the thread\'s home chat (see "Pinned chats") is the default.',
@@ -88,7 +121,7 @@ export function buildSystemPrompt({
       'Prefer answering straight away when the context already answers the question.',
       ...(includeReconcileHint || businessContext ? [
         'For expense reconciliation or other sites, CALL reconcile.',
-        'When several chats are @mentioned this turn, CALL reconcile once with no chat arg (it runs each mentioned site).',
+        'When several chats are @mentioned this turn, CALL reconcile once with no chat arg so each mentioned site runs.',
         'When only one site is needed, CALL reconcile with that chat name.',
         'If the user named a day (e.g. 10th Oct, yesterday), pass it as date in reconcile args so the skill picks that day\'s sheet.',
         'Do not invent reconciliation numbers — always CALL reconcile (or use a labelled comparison already in context for that same site).',
@@ -229,8 +262,22 @@ export class ContextEngine {
     this.mediaIndexService = mediaIndexService;
   }
 
-  async prefetch({ query, scopeJids = [], provider = null, intent = null, skipSearch = false, priorSourceJids = [], priorCitedMessages = [], focusPriorOnly = false }) {
-    const budget = budgetsForProvider(provider, this.db).contextTokens;
+  async prefetch({
+    query,
+    scopeJids = [],
+    provider = null,
+    intent = null,
+    skipSearch = false,
+    priorSourceJids = [],
+    priorCitedMessages = [],
+    focusPriorOnly = false,
+    qualityTier = null,
+  }) {
+    const budgets = budgetsForProvider(provider, this.db);
+    const budget = budgets.contextTokens;
+    const tier = qualityTier || budgets.qualityTier || resolveQualityTier(provider);
+    const windowRadius = budgets.scopedWindowRadius || GPT_LIMITS.scopedWindowRadius;
+    const neighborRadius = budgets.neighborRadius || GPT_LIMITS.neighborRadius;
     const range = detectTimeRange(query);
     const broad = isBroadQuery(query);
     const isSituationalRecent = /\b(?:where\s+(?:are|r)\s+we|where\s+we\s+(?:heading|meeting|going)|did\s+(?:you|they)\s+leave|what\s+did\s+(?:he|she|they)\s+(?:just\s+)?say)\b/i.test(String(query || ''));
@@ -243,26 +290,39 @@ export class ContextEngine {
     const optsDirectPriorOnly = Boolean(focusPriorOnly);
 
     const currentChatName = scoped.length === 1 ? this.directory.name(scoped[0]) : null;
-    const resolvedIntent = intent || heuristicDecompose(query);
+    // Tier A: always start with heuristic (+ directory entity resolve). Tier C / thin Tier B may upgrade via LLM.
+    let resolvedIntent = intent || heuristicDecompose(query, { directory: this.directory });
+    // Enrich entities against roster even when caller passed a heuristic intent without directory.
+    if (Array.isArray(resolvedIntent?.candidateEntities)) {
+      const extra = heuristicDecompose(query, { directory: this.directory }).candidateEntities || [];
+      resolvedIntent = {
+        ...resolvedIntent,
+        candidateEntities: [...new Set([...(resolvedIntent.candidateEntities || []), ...extra])],
+      };
+    }
 
-    const candidateJids = [];
-    if (!skipSearch && Array.isArray(resolvedIntent?.candidateEntities)) {
-      for (const ent of resolvedIntent.candidateEntities) {
+    const resolveEntityJids = (intentObj) => {
+      const out = [];
+      if (!intentObj || skipSearch) return out;
+      for (const ent of intentObj.candidateEntities || []) {
         const resolved = this.directory.resolve(ent);
-        if (resolved?.chatJid && !scoped.includes(resolved.chatJid) && !candidateJids.includes(resolved.chatJid)) {
-          candidateJids.push(resolved.chatJid);
+        if (resolved?.chatJid && !scoped.includes(resolved.chatJid) && !out.includes(resolved.chatJid)) {
+          out.push(resolved.chatJid);
         } else if (!resolved && /\s/.test(String(ent || ''))) {
           for (const part of String(ent).split(/\s+/).reverse()) {
             if (part.length < 4) continue;
             const partMatch = this.directory.resolve(part);
-            if (partMatch?.chatJid && !scoped.includes(partMatch.chatJid) && !candidateJids.includes(partMatch.chatJid)) {
-              candidateJids.push(partMatch.chatJid);
-              if (candidateJids.length >= 3) break;
+            if (partMatch?.chatJid && !scoped.includes(partMatch.chatJid) && !out.includes(partMatch.chatJid)) {
+              out.push(partMatch.chatJid);
+              if (out.length >= 3) break;
             }
           }
         }
       }
-    }
+      return out;
+    };
+
+    let candidateJids = resolveEntityJids(resolvedIntent);
 
     const pinnedPrior = [];
     const seenPriorIds = new Set();
@@ -282,33 +342,83 @@ export class ContextEngine {
       }
     }
 
-    const chatsToSearch = scoped.length
+    // When the turn is chat-scoped, stay inside that chat (no entity cross-talk).
+    // Candidate entity chats are only added for global / unscoped Ask AI.
+    let chatsToSearch = scoped.length
       ? [...scoped]
       : (anchoredJids.length
           ? (pinnedPrior.length ? [...anchoredJids.slice(0, 2)] : [...anchoredJids.slice(0, 2), null])
           : [null]);
-    for (const jid of candidateJids) {
-      if (!chatsToSearch.includes(jid)) chatsToSearch.push(jid);
+    if (!scoped.length) {
+      for (const jid of candidateJids) {
+        if (!chatsToSearch.includes(jid)) chatsToSearch.push(jid);
+      }
     }
 
-    const runSearches = (withRange) => Promise.all(
-      chatsToSearch.map((jid) => hybridSearch({
+    const runSearches = (withRange, intentObj = resolvedIntent, jids = chatsToSearch) => Promise.all(
+      jids.map((jid) => hybridSearch({
         db: this.db,
         embeddings: this.embeddings,
-        query: resolvedIntent?.cleanedQuery || query,
+        query: intentObj?.cleanedQuery || query,
         chatJid: jid,
         startTs: withRange ? (range?.startTs ?? null) : null,
         endTs: withRange ? (range?.endTs ?? null) : null,
         limit: pinnedPrior.length ? (optsDirectPriorOnly ? 6 : 8) : 20,
         mediaIndexService: this.mediaIndexService,
-        intent: resolvedIntent,
+        intent: intentObj,
+        neighborRadius,
       }).catch(() => ({ messages: [] }))),
     );
 
     let searchResults = (overview || skipSearch) ? [] : await runSearches(true);
+    let totalHits = searchResults.reduce((acc, r) => acc + (r?.messages?.length || 0), 0);
+
+    // Tier B conditional / Tier C always: LLM query decompose when heuristic path is weak.
+    const thinHits = !overview && !skipSearch && totalHits < 4;
+    if (
+      !overview
+      && !skipSearch
+      && provider
+      && shouldLlmDecompose(tier, resolvedIntent, query, { thinHits })
+    ) {
+      try {
+        const llmIntent = await decomposeQuery(query, {
+          provider,
+          currentChatName,
+          directory: this.directory,
+          timeoutMs: tier.letter === 'C' ? 3500 : 2200,
+        });
+        if (llmIntent?.cleanedQuery) {
+          resolvedIntent = {
+            ...resolvedIntent,
+            ...llmIntent,
+            lexicalQueries: [...new Set([
+              ...(resolvedIntent.lexicalQueries || []),
+              ...(llmIntent.lexicalQueries || []),
+            ])],
+            semanticQueries: [...new Set([
+              ...(resolvedIntent.semanticQueries || []),
+              ...(llmIntent.semanticQueries || []),
+            ])],
+            candidateEntities: [...new Set([
+              ...(resolvedIntent.candidateEntities || []),
+              ...(llmIntent.candidateEntities || []),
+            ])],
+          };
+          candidateJids = resolveEntityJids(resolvedIntent);
+          if (!scoped.length) {
+            for (const jid of candidateJids) {
+              if (!chatsToSearch.includes(jid)) chatsToSearch.push(jid);
+            }
+          }
+          searchResults = await runSearches(true, resolvedIntent, chatsToSearch);
+          totalHits = searchResults.reduce((acc, r) => acc + (r?.messages?.length || 0), 0);
+        }
+      } catch { /* keep heuristic results */ }
+    }
+
     const isMultiClause = /,|\band\b/i.test(String(query || '')) && String(query || '').split(/\s+/).length >= 8;
     if (!overview && !skipSearch && range && (range.specificDate || range.multiDate || isMultiClause)) {
-      const totalHits = searchResults.reduce((acc, r) => acc + (r?.messages?.length || 0), 0);
       if (totalHits === 0 || (isMultiClause && totalHits < 15)) {
         const undated = await runSearches(false);
         searchResults = searchResults.map((r, i) => {
@@ -404,6 +514,31 @@ export class ContextEngine {
       packHitsSection(remaining);
     }
 
+    // Tier A: when scoped to one chat, pack a contiguous window around the top hit
+    // (SQLite only — helps small models that won't CALL read).
+    if (scoped.length === 1 && hits.length > 0 && remaining > 200 && typeof this.db.getChatNeighbors === 'function') {
+      const top = hits[0];
+      try {
+        const around = this.db.getChatNeighbors(
+          top.chatJid || scoped[0],
+          top.timestamp,
+          top.id,
+          Math.max(windowRadius, neighborRadius),
+        ) || [];
+        const name = currentChatName || this.directory.name(scoped[0]);
+        const windowMsgs = around.map((m) => ({
+          ...m,
+          chatName: m.chatName || name,
+        }));
+        const packedWin = packMessages(windowMsgs, Math.min(remaining, Math.floor(budget * 0.28)), seen);
+        if (packedWin.count) {
+          sections.push(`# Conversation around top match in ${name}\n${packedWin.text}`);
+          remaining -= packedWin.tokens;
+          all.push(...windowMsgs);
+        }
+      } catch { /* ignore */ }
+    }
+
     if (broad && !range && remaining > 0) {
       const jid = scoped.length === 1 ? scoped[0] : null;
       const rows = this.db.getRecentThreadSummaries(jid, GPT_LIMITS.maxSummaries);
@@ -420,8 +555,10 @@ export class ContextEngine {
 
     return {
       text: sections.join('\n\n'),
-      messages: [...new Map(all.filter((m) => seen.has(m.id)).map((m) => [m.id, m])).values()],
+      messages: [...new Map(all.filter((m) => m?.id != null && seen.has(m.id)).map((m) => [m.id, m])).values()],
       range,
+      intent: resolvedIntent,
+      qualityTier: tier,
     };
   }
 }

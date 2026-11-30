@@ -34,6 +34,7 @@ Searchable operates as a hybrid local web application and packaged Electron desk
   - Context engine (`src/gpt/context.js`) packing WhatsApp context within `GPT_LIMITS` budgets.
   - Provider adapters (`src/llm/`): Ollama, Groq, OpenAI, Gemini, Claude, OpenRouter.
   - Grounding and citation engine (`src/search/grounding.js`) enforcing `[m...]` reference integrity.
+  - **Quality tiers** (`src/gpt/quality-tier.js`): Tier A (everyone) = directory entities, Hinglish variants, scoped window pack, intent-gated prompts; Tier B (local/small) = conditional LLM decompose + rule claim verify; Tier C (cloud/large) = always decompose + LLM verify + roomier budgets. Prefetch stays heuristic-first so small models keep TTFT.
 
 ## 2. Directory Layout
 

@@ -445,6 +445,79 @@ export function dropUnsupportedQuotes(answer, citedTexts) {
 }
 
 /**
+ * Tier B rule-based claim check: sentences that cite `[m123]` must share enough
+ * content tokens with that message body. Softens/drops weakly grounded claims
+ * without a second LLM round (safe for small local models).
+ *
+ * @param {string} answer
+ * @param {Map<number, string>|Record<number, string>} textsById
+ * @returns {{ text: string, removed: string[] }}
+ */
+export function verifyCitedClaims(answer, textsById) {
+  const removed = [];
+  const lookup = textsById instanceof Map
+    ? textsById
+    : new Map(Object.entries(textsById || {}).map(([k, v]) => [Number(k), v]));
+
+  const stop = new Set([
+    ...NON_ENTITY_WORDS,
+    'said', 'says', 'asked', 'replied', 'mentioned', 'shared', 'sent', 'wrote',
+  ]);
+  const contentTokens = (s) => [...new Set(
+    String(s || '')
+      .toLowerCase()
+      .replace(/\[m\d+\]/gi, ' ')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !stop.has(w)),
+  )];
+
+  const lines = String(answer || '').split('\n');
+  const kept = [];
+  for (const line of lines) {
+    const cites = [...line.matchAll(/\[m(\d+)\]/gi)].map((m) => Number(m[1]));
+    if (!cites.length) {
+      kept.push(line);
+      continue;
+    }
+    const claimToks = contentTokens(line);
+    if (claimToks.length < 2) {
+      kept.push(line);
+      continue;
+    }
+    let bestOverlap = 0;
+    let bestRatio = 0;
+    for (const id of cites) {
+      const body = lookup.get(id);
+      if (!body) continue;
+      const bodyToks = new Set(contentTokens(body));
+      let overlap = 0;
+      for (const t of claimToks) {
+        if (bodyToks.has(t)) overlap += 1;
+      }
+      const ratio = overlap / claimToks.length;
+      if (overlap > bestOverlap) bestOverlap = overlap;
+      if (ratio > bestRatio) bestRatio = ratio;
+    }
+    // Require modest overlap: at least 2 tokens or ~30% of claim tokens.
+    if (bestOverlap >= 2 || bestRatio >= 0.3) {
+      kept.push(line);
+    } else {
+      removed.push(line.trim().slice(0, 120));
+      // Keep the line but strip citations so UI doesn't jump to a weak match,
+      // and soften absolute wording slightly by leaving prose without fake handles.
+      const stripped = line.replace(/\s*\[m\d+\]/gi, '').trim();
+      if (stripped) kept.push(stripped);
+    }
+  }
+
+  return {
+    text: kept.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+    removed,
+  };
+}
+
+/**
  * Same as dropUnsupportedQuotes but for Ask AI `[m123]` handles.
  * `textsById` maps numeric message row id → message body text.
  *
