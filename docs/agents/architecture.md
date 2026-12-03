@@ -22,6 +22,7 @@ Searchable operates as a hybrid local web application and packaged Electron desk
   - Electron 45 runtime wrapping the local server and web UI.
   - Desktop data path: `~/Library/Application Support/Searchable/data` (macOS).
   - Explicit loopback security policies: permissions restricted via `electron/media-permissions.cjs`.
+  - **Fast chat load (Electron GPT UI):** in-memory `/api/chats` cache + WS `chatTouches` patches (`src/web/chat-list-cache.js`); slim `/api/messages?slim=1`; IndexedDB roster/message cache (`public/gpt-app/desktop-chat-cache.js`). Browser keeps full-refetch behaviour.
 
 * **WhatsApp Integration (`src/whatsapp/wa-client.js`)**:
   - Powered by `@whiskeysockets/baileys`.
