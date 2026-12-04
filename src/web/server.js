@@ -86,6 +86,13 @@ import {
   rejectUntrustedOrigin,
   renderPublicOrigin,
 } from './http-security.js';
+import {
+  buildChatTouchesFromMessageRows,
+  invalidateChatListCache,
+  patchChatListCache,
+  readChatListCache,
+  writeChatListCache,
+} from './chat-list-cache.js';
 
 const require = createRequire(import.meta.url);
 const express = require('express');
@@ -121,6 +128,28 @@ function sanitizeClientMessage(m, isMediaQueued = null) {
   if (o.timestamp != null) o.timestamp = normalizeUnixSeconds(o.timestamp);
   if (o.mediaIndexStatus) o.mediaIndexStatus = String(o.mediaIndexStatus);
   return o;
+}
+
+/** Drop heavy fields not needed for the first paint of a chat transcript (Electron fast path). */
+function slimClientMessage(m, isMediaQueued = null) {
+  const o = sanitizeClientMessage(m, isMediaQueued);
+  if (!o || typeof o !== 'object') return o;
+  delete o.mediaAiIndex;
+  delete o.contactPayload;
+  // Keep a short quote preview if present; drop bulky nested payloads.
+  if (o.quotedPayload && typeof o.quotedPayload === 'object') {
+    o.quotedPayload = {
+      sender: o.quotedPayload.sender || null,
+      text: String(o.quotedPayload.text || '').slice(0, 120) || null,
+      mediaType: o.quotedPayload.mediaType || null,
+    };
+  }
+  return o;
+}
+
+function sanitizeMessageListSlim(list, isMediaQueued = null) {
+  if (!Array.isArray(list)) return list;
+  return list.map((m) => slimClientMessage(m, isMediaQueued));
 }
 
 /** Per-chat latest timestamp + insert count for sidebar reorder without refetching all chats. */
@@ -590,6 +619,64 @@ export default class WebServer {
     return stats;
   }
 
+  _invalidateChatListCaches(tenantId) {
+    try {
+      const st = this._getTenantState(tenantId);
+      invalidateChatListCache(st);
+    } catch { /* ignore */ }
+  }
+
+  /**
+   * Sidebar roster for GET /api/chats — cached in memory so WS-driven refreshes
+   * do not re-run getChatStats() aggregations every few hundred ms.
+   */
+  async _getChatListForApi(tenantId, { force = false } = {}) {
+    const tid = tenantId || getCurrentTenantId();
+    const st = this._getTenantState(tid);
+    const busy = this.isTenantWaHistoryBusy(tid);
+    if (!force) {
+      const hit = readChatListCache(st, { busy });
+      if (hit) return hit;
+    }
+
+    let stats = runWithTenant(tid, () => this.db.getChatStats());
+    try {
+      const wa = st?.waClient;
+      const skipHeavyOverlay = busy;
+      if (wa && typeof wa.overlayResolvedChatNames === 'function') {
+        stats = await wa.overlayResolvedChatNames(stats, { lidLookup: !skipHeavyOverlay });
+      }
+      if (wa && typeof wa.mergeLinkedPersonalChatStats === 'function') {
+        stats = await wa.mergeLinkedPersonalChatStats(stats);
+      }
+      const liveUnread = wa && typeof wa.getUnreadCountsMap === 'function'
+        ? wa.getUnreadCountsMap()
+        : new Map();
+      const persistedUnread = this.db.getAllChatUnread();
+      const mentionMemo = new Map();
+      stats = stats.map((row) => {
+        const live = liveUnread.get(row.chatJid);
+        const stored = persistedUnread.get(row.chatJid);
+        const unreadCount = Math.max(
+          Number.isFinite(live) ? live : 0,
+          Number.isFinite(stored) ? stored : 0,
+        );
+        const preview = row.lastMessagePreview
+          ? this._resolveNumericMentions(row.lastMessagePreview, wa, mentionMemo)
+          : row.lastMessagePreview;
+        return {
+          ...row,
+          lastMessagePreview: preview,
+          unreadCount: unreadCount > 0 ? unreadCount : 0,
+        };
+      });
+    } catch (_) {
+      /* keep DB-only titles */
+    }
+    writeChatListCache(st, stats);
+    return stats;
+  }
+
   _getCachedSyncCompleteness(tenantId, { force = false } = {}) {
     const st = this._getTenantState(tenantId);
     const now = Date.now();
@@ -983,7 +1070,19 @@ export default class WebServer {
             console.warn('[WA] persist unread:', e.message);
           }
         });
-        this._broadcast({ type: 'wa-unread', data: { updates: updates || [] } }, tid);
+        const unreadUpdates = updates || [];
+        if (unreadUpdates.length) {
+          patchChatListCache(
+            this._getTenantState(tid),
+            unreadUpdates.map((u) => ({
+              chatJid: u.chatJid,
+              unreadCount: u.unreadCount,
+              count: 0,
+              lastMessageTs: 0,
+            })),
+          );
+        }
+        this._broadcast({ type: 'wa-unread', data: { updates: unreadUpdates } }, tid);
       },
       onHistorySyncComplete: () => this._runWaHistoryCompleteHooks(tid, waClient),
       onResolvedDisplayName: (jid, name) => {
@@ -1048,8 +1147,11 @@ export default class WebServer {
           // Always push a live tick so the sidebar/open chat refresh even when
           // Baileys re-delivers a message we already stored (INSERT OR IGNORE).
           if ((rows || []).length) {
-            const baseTouches = summarizeChatTouchesFromRows(rows);
+            const baseTouches = buildChatTouchesFromMessageRows(rows);
             const stNow = this._getTenantState(tid);
+            // Keep in-memory roster warm: patch known chats; invalidate if a new chat appeared.
+            const allKnown = patchChatListCache(stNow, baseTouches);
+            if (inserted > 0 && !allKnown) this._invalidateChatListCaches(tid);
             const waNow = stNow?.waClient;
             void (async () => {
               const chatTouches = await expandChatTouchesWithLinkedJids(waNow, baseTouches);
@@ -1726,7 +1828,7 @@ export default class WebServer {
     });
 
     // ── Chat & Message APIs ───────────────────────────────────────────
-    this._app.get('/api/chats', async (_req, res) => {
+    this._app.get('/api/chats', async (req, res) => {
       try {
         const tid = getCurrentTenantId();
         if (!this._repairedFutureTs) {
@@ -1736,44 +1838,8 @@ export default class WebServer {
             console.log(`[DB] Repaired ${repaired} future-dated import message(s)`);
           }
         }
-        let stats = this.db.getChatStats();
-        try {
-          const st = this._getTenantState(tid);
-          const wa = st?.waClient;
-          const skipHeavyOverlay = this.isTenantWaHistoryBusy(tid);
-          // Always overlay in-memory contact titles. Skipping this while history is busy
-          // is why 1:1 names only appeared after opening a chat (chat-details hits the cache).
-          if (wa && typeof wa.overlayResolvedChatNames === 'function') {
-            stats = await wa.overlayResolvedChatNames(stats, { lidLookup: !skipHeavyOverlay });
-          }
-          if (wa && typeof wa.mergeLinkedPersonalChatStats === 'function') {
-            stats = await wa.mergeLinkedPersonalChatStats(stats);
-          }
-          // Unread: prefer live WhatsApp map, fall back to persisted counts across restarts.
-          const liveUnread = wa && typeof wa.getUnreadCountsMap === 'function'
-            ? wa.getUnreadCountsMap()
-            : new Map();
-          const persistedUnread = this.db.getAllChatUnread();
-          const mentionMemo = new Map();
-          stats = stats.map((row) => {
-            const live = liveUnread.get(row.chatJid);
-            const stored = persistedUnread.get(row.chatJid);
-            const unreadCount = Math.max(
-              Number.isFinite(live) ? live : 0,
-              Number.isFinite(stored) ? stored : 0,
-            );
-            const preview = row.lastMessagePreview
-              ? this._resolveNumericMentions(row.lastMessagePreview, wa, mentionMemo)
-              : row.lastMessagePreview;
-            return {
-              ...row,
-              lastMessagePreview: preview,
-              unreadCount: unreadCount > 0 ? unreadCount : 0,
-            };
-          });
-        } catch (_) {
-          /* keep DB-only titles */
-        }
+        const force = String(req.query?.refresh || '') === '1' || String(req.query?.force || '') === '1';
+        const stats = await this._getChatListForApi(tid, { force });
         res.json(stats);
       } catch (err) {
         console.error('[/api/chats]', err.message);
@@ -1835,6 +1901,7 @@ export default class WebServer {
       const limit = Math.min(parseInt(req.query.limit, 10) || 80, MAX_MESSAGES_PAGE);
       const offset = parseInt(req.query.offset, 10) || 0;
       const focusMessageId = typeof req.query.focusMessageId === 'string' ? req.query.focusMessageId.trim() : '';
+      const slim = String(req.query.slim || '') === '1' || String(req.query.slim || '').toLowerCase() === 'true';
       let jids = [chatJid];
       if (typeof this.db?.getLinked1on1Jids === 'function') {
         const dbLinked = this.db.getLinked1on1Jids(chatJid);
@@ -1862,7 +1929,9 @@ export default class WebServer {
             rows = this.db.getMessagesPaginatedForJids(unique, limit, offset);
           }
         }
-        const sanitized = sanitizeMessageList(rows, isQueued);
+        const sanitized = slim
+          ? sanitizeMessageListSlim(rows, isQueued)
+          : sanitizeMessageList(rows, isQueued);
         const tid = getCurrentTenantId();
         const is1on1Chat = !chatJid.endsWith('@g.us')
           && chatJid !== 'status@broadcast'
@@ -2100,6 +2169,7 @@ export default class WebServer {
         const tid = getCurrentTenantId();
         const st = this._getTenantState(tid);
         const wa = st?.waClient;
+        patchChatListCache(st, [{ chatJid, unreadCount: 0, count: 0, lastMessageTs: 0 }]);
         if (wa && typeof wa.clearChatUnread === 'function') {
           wa.clearChatUnread(chatJid);
         } else {

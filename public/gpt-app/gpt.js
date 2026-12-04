@@ -10,6 +10,13 @@ import {
     updateComposerVisibility,
 } from '/js/composer.js';
 import { CHAT_PAGE, INITIAL_CHAT_MESSAGES_LIMIT } from '/js/constants.js';
+import {
+  isDesktopApp,
+  loadCachedMessages,
+  loadCachedRoster,
+  saveCachedMessages,
+  saveCachedRoster,
+} from './desktop-chat-cache.js';
 import { renderExpenseDiff } from '/js/expense-sheet-view.js';
 import { initExpenses } from '/js/expenses.js';
 import { initFetchShim } from '/js/fetch-shim.js';
@@ -455,22 +462,33 @@ function connectSyncSocket() {
     } else if (msg.type === 'wa-unread') {
       applyUnreadUpdates(msg.data?.updates);
     } else if (msg.type === 'new-messages') {
-      // Keep the sidebar current; only re-paint the open transcript when this chat moved.
-      scheduleLoadChats();
+      // Electron: patch sidebar from chatTouches (WA-style). Browser keeps full refetch.
+      if (isDesktopApp() && Array.isArray(msg.data?.chatTouches) && msg.data.chatTouches.length) {
+        const needFull = applyGptChatTouches(msg.data.chatTouches);
+        if (needFull) scheduleLoadChats({ coalesceMs: 600 });
+        else {
+          renderChats();
+          void saveCachedRoster(state.chats);
+        }
+      } else {
+        scheduleLoadChats();
+      }
       if (openChatTouched(msg.data)) scheduleReloadActiveWaMessages({ coalesceMs: 120 });
     } else if (msg.type === 'message-media-ready') {
       if (openChatTouched(msg.data)) scheduleReloadActiveWaMessages({ coalesceMs: 120 });
     } else if (msg.type === 'sender-names-resolved') {
       if (msg.data?.refreshActive) {
         if (state.activeChatJid) scheduleReloadActiveWaMessages({ coalesceMs: 120 });
-        scheduleLoadChats();
+        scheduleLoadChats({ coalesceMs: isDesktopApp() ? 800 : 250 });
       } else if (msg.data?.updates?.length && openChatTouched(msg.data)) {
         applyResolvedSenderUpdatesToOpenChat(msg.data.chatJid, msg.data.updates);
       }
     } else if (msg.type === 'message-reaction' && msg.data) {
       applyIncomingReactionToDom(msg.data);
     } else if (msg.type === 'chat-names-refreshed') {
-      scheduleLoadChats();
+      // Names need a forced roster refresh (cache may still hold old titles).
+      clearTimeout(_loadChatsTimer);
+      _loadChatsTimer = setTimeout(() => { void loadChats({ force: true }); }, isDesktopApp() ? 500 : 250);
       if (state.activeChatJid && !state.activeChatJid.endsWith('@g.us')) {
         scheduleReloadActiveWaMessages({ coalesceMs: 150 });
       }
@@ -1205,9 +1223,45 @@ function onAccountChanged(detail = {}) {
   if (!els.settings.hidden && state.settingsTab === 'account') void refreshAccountPanel();
 }
 
+/**
+ * Electron incremental sidebar update from WS chatTouches (preview + recency).
+ * @returns {boolean} true if an unknown chat needs a full /api/chats refresh
+ */
+function applyGptChatTouches(touches) {
+  if (!Array.isArray(touches) || !touches.length) return false;
+  if (!Array.isArray(state.chats) || !state.chats.length) return true;
+  const known = new Set(state.chats.map((c) => c.chatJid));
+  let needFull = false;
+  for (const t of touches) {
+    const jid = t?.chatJid;
+    if (!jid) continue;
+    if (!known.has(jid)) {
+      needFull = true;
+      continue;
+    }
+    const ch = state.chats.find((c) => c.chatJid === jid);
+    if (!ch) continue;
+    const ts = Number(t.lastMessageTs) || 0;
+    const delta = Number(t.count) || 0;
+    if (ts > 0) ch.lastMessageTs = Math.max(ch.lastMessageTs || 0, ts);
+    if (delta > 0) ch.messageCount = (ch.messageCount || 0) + delta;
+    if (t.lastMessagePreview != null) ch.lastMessagePreview = t.lastMessagePreview;
+    if (t.lastMessageFromMe != null) ch.lastMessageFromMe = !!t.lastMessageFromMe;
+    if (t.lastMessageReceipt !== undefined) ch.lastMessageReceipt = t.lastMessageReceipt;
+    if (t.lastMessageId != null) ch.lastMessageId = t.lastMessageId;
+    if (t.chatName && (!ch.chatName || ch.chatName.includes('@'))) ch.chatName = t.chatName;
+    if (t.unreadCount != null && jid !== state.activeChatJid) {
+      ch.unreadCount = Math.max(0, Number(t.unreadCount) || 0);
+    }
+  }
+  state.chats.sort((a, b) => (b.lastMessageTs || 0) - (a.lastMessageTs || 0));
+  store.chatData = state.chats;
+  return needFull;
+}
+
 let _loadChatsInFlight = null;
 let _loadChatsQueued = false;
-async function loadChats() {
+async function loadChats({ force = false } = {}) {
   if (_loadChatsInFlight) {
     _loadChatsQueued = true;
     return _loadChatsInFlight;
@@ -1215,11 +1269,13 @@ async function loadChats() {
   _loadChatsInFlight = (async () => {
     try {
       // WhatsApp / imported roster — not GPT threads (those use loadThreads → /api/gpt/conversations).
-      const res = await fetch('/api/chats', { headers: authHeaders() });
+      const qs = force ? '?refresh=1' : '';
+      const res = await fetch(`/api/chats${qs}`, { headers: authHeaders() });
       if (!res.ok) throw new Error('failed');
       const data = await res.json();
       state.chats = Array.isArray(data) ? data : (data.chats || []);
       store.chatData = state.chats;
+      if (isDesktopApp()) void saveCachedRoster(state.chats);
     } catch { /* keep prior roster on transient abort */ }
     autoSelectSidebarTab();
     renderChats();
@@ -1232,6 +1288,16 @@ async function loadChats() {
     }
   });
   return _loadChatsInFlight;
+}
+
+/** Desktop first-open page is smaller + slim fields for faster TTFB. */
+function desktopOpenChatFetchUrl(jid, { focusStr = '', cleanFocus = '' } = {}) {
+  const limit = isDesktopApp() ? Math.min(60, INITIAL_CHAT_MESSAGES_LIMIT) : INITIAL_CHAT_MESSAGES_LIMIT;
+  const slim = isDesktopApp() ? '&slim=1' : '';
+  if (focusStr) {
+    return `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=200&focusMessageId=${encodeURIComponent(cleanFocus)}${slim}`;
+  }
+  return `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=${limit}&offset=0${slim}`;
 }
 
 let _prewarmedTopChats = false;
@@ -1453,6 +1519,14 @@ async function openChatTab(jid, name = '', { pushUrl = true, focusMessageId = nu
     paintWaMessages(jid, state.chatMessages.get(jid), { forceScroll: true });
   } else {
     els.waView.innerHTML = '<div class="gpt-wa-loading">Loading messages…</div>';
+    // Electron: paint durable cache while network fetch is in flight.
+    if (isDesktopApp()) {
+      void loadCachedMessages(jid).then((cached) => {
+        if (!cached?.length || state.activeChatJid !== jid || state.chatMessages.has(jid)) return;
+        state.chatMessages.set(jid, cached);
+        paintWaMessages(jid, cached, { forceScroll: true });
+      });
+    }
   }
   // Soft prioritize recent pending media; earlier opens stay on the priority stack.
   if (jid && !String(jid).endsWith('@imported')) {
@@ -1463,22 +1537,22 @@ async function openChatTab(jid, name = '', { pushUrl = true, focusMessageId = nu
     }).catch(() => {});
   }
   try {
-    const msgUrl = focusStr
-      ? `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=200&focusMessageId=${encodeURIComponent(cleanFocus)}`
-      : `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=${INITIAL_CHAT_MESSAGES_LIMIT}&offset=0`;
+    const msgUrl = desktopOpenChatFetchUrl(jid, { focusStr, cleanFocus });
     const res = await fetch(msgUrl, { headers: authHeaders() });
     const msgs = res.ok ? await res.json() : [];
     const list = Array.isArray(msgs) ? msgs : [];
     state.chatMessages.set(jid, list);
+    if (isDesktopApp() && list.length) void saveCachedMessages(jid, list);
     if (!focusStr && list.length) {
       const sorted = [...list].sort((a, b) => (messageTimestampToDate(a.timestamp)?.getTime() ?? 0) - (messageTimestampToDate(b.timestamp)?.getTime() ?? 0));
       store.chatOldestAnchorTs = sorted[0]?.timestamp ?? null;
       store.chatMessagesOffset = list.length;
+      const openLimit = isDesktopApp() ? Math.min(60, INITIAL_CHAT_MESSAGES_LIMIT) : INITIAL_CHAT_MESSAGES_LIMIT;
       const chRow = state.chats.find((c) => c.chatJid === jid);
       if (typeof chRow?.messageCount === 'number') {
         store.chatHasMoreLocal = list.length < chRow.messageCount;
       } else {
-        store.chatHasMoreLocal = list.length >= INITIAL_CHAT_MESSAGES_LIMIT;
+        store.chatHasMoreLocal = list.length >= openLimit;
       }
     }
     if (state.activeChatJid === jid) {
@@ -1503,8 +1577,9 @@ async function loadOlderWaChatPage() {
   if (!jid || store.chatLoadingOlder || store.activeFocusMessageId || !store.chatHasMoreLocal) return;
   store.chatLoadingOlder = true;
   try {
+    const slim = isDesktopApp() ? '&slim=1' : '';
     const res = await fetch(
-      `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=${CHAT_PAGE}&offset=${store.chatMessagesOffset || 0}`,
+      `/api/messages?chatJid=${encodeURIComponent(jid)}&limit=${CHAT_PAGE}&offset=${store.chatMessagesOffset || 0}${slim}`,
       { headers: authHeaders() },
     );
     const rows = res.ok ? await res.json() : [];
@@ -3334,6 +3409,18 @@ async function boot() {
   setInterval(() => { void syncWaState(); }, 15000);
   connectSyncSocket();
   const params = new URLSearchParams(location.search);
+  // Electron: paint roster from IndexedDB immediately, then revalidate over HTTP.
+  if (isDesktopApp()) {
+    try {
+      const cached = await loadCachedRoster();
+      if (cached?.chats?.length && !state.chats.length) {
+        state.chats = cached.chats;
+        store.chatData = state.chats;
+        autoSelectSidebarTab();
+        renderChats();
+      }
+    } catch { /* ignore */ }
+  }
   await Promise.all([loadThreads(), loadModels(), loadChats()]);
   // Keep classic helpers (title resolution / forward list) in sync with the GPT chat roster.
   store.chatData = state.chats;
