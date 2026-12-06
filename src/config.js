@@ -122,12 +122,15 @@ const config = {
   })(),
   /**
    * How much of the phone's `messaging-history.set` dump to store, in days.
-   * Default `0` keeps the whole archive the phone sends — that dump is the only
-   * bulk source of older messages, so dropping old rows here is what made history
-   * searches stop at ~7 days. Set `WA_HISTORY_KEEP_DAYS` to a positive number to
-   * shed older rows instead (load-shedding for very large accounts).
+   * Default `180` (6 months) keeps initial archive sync practical and fast;
+   * set `WA_HISTORY_KEEP_DAYS=0` to store the entire multi-year archive.
    */
-  waHistoryKeepDays: Math.max(0, parseInt(process.env.WA_HISTORY_KEEP_DAYS || '0', 10) || 0),
+  waHistoryKeepDays: (() => {
+    const raw = process.env.WA_HISTORY_KEEP_DAYS;
+    if (raw == null || String(raw).trim() === '') return 180;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? Math.max(0, n) : 180;
+  })(),
   /** Rows per SQLite batch during `messaging-history.set` (balanced with WAL mode for speed and event-loop health). */
   waHistoryChunkSize: Math.max(50, parseInt(process.env.WA_HISTORY_CHUNK_SIZE || '1000', 10) || 1000),
   /** Idle ms after the last history batch before marking sync complete (Baileys often pauses 15–30s between batches). */

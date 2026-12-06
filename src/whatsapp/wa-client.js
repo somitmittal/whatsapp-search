@@ -1297,14 +1297,22 @@ export default class WaClient {
     if (this._sock) return;
 
     const priorCfg = loadCfg(this._configFile);
-    // One-shot FULL history (recovery). Keep the flag until a history batch arrives so
-    // conflict/reconnect loops do not permanently skip the phone archive.
-    //
-    // Important: do NOT auto-flip `initialHistorySyncDone` here when creds exist.
-    // After a QR scan Baileys reconnects with saved creds while the flag is still
-    // false — treating that as “already synced” skipped the entire archive (empty chats).
+    // If the local DB already has a populated archive (e.g. >= 50 messages) and it's not
+    // an explicit user resync, heal `initialHistorySyncDone: true` so restarts use fast
+    // RECENT catch-up instead of looping FULL history requests.
+    let initialHistorySyncDone = Boolean(priorCfg.initialHistorySyncDone);
+    if (
+      !initialHistorySyncDone
+      && !priorCfg.acceptHistoryOnce
+      && this._forceFullHistoryOnce !== true
+      && (this._db?.getTotalStats?.().totalMessages || 0) >= 50
+    ) {
+      initialHistorySyncDone = true;
+      saveCfg(this._configFile, { ...priorCfg, initialHistorySyncDone: true });
+      console.log('[WA] Archive already populated — switching to steady RECENT sync');
+    }
     let flags = resolveHistorySyncSocketFlags({
-      initialHistorySyncDone: Boolean(priorCfg.initialHistorySyncDone),
+      initialHistorySyncDone,
       acceptHistoryOnce: Boolean(priorCfg.acceptHistoryOnce),
       forceFullHistoryOnce: this._forceFullHistoryOnce === true,
       waSyncFullHistory: config.waSyncFullHistory,
@@ -1551,11 +1559,11 @@ export default class WaClient {
       }
       if (rows.length) {
         this._enqueueBatch(rows);
-        // Coalesce offline/catch-up bursts (append or pre-historyDone) into larger SQLite
-        // batches (up to 200 rows / 300ms) instead of flushing 1-6 msgs per WS frame.
-        const isBurst = type === 'append' || !this._historyDone;
-        const maxBatch = isBurst ? 200 : 25;
-        const debounceMs = isBurst ? 300 : 40;
+        // Live `notify` messages flush in near real-time (20ms / 10 rows) even during sync;
+        // `append` catch-up bursts coalesce up to 150 rows / 150ms for fast SQLite batching.
+        const isAppendBurst = type === 'append';
+        const maxBatch = isAppendBurst ? 150 : 10;
+        const debounceMs = isAppendBurst ? 150 : 20;
         if (this._pendingBatch.length >= maxBatch) {
           clearTimeout(this._liveFlushTimer);
           this._liveFlushTimer = null;

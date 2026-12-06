@@ -177,17 +177,28 @@ function summarizeChatTouchesFromRows(rows) {
 async function expandChatTouchesWithLinkedJids(wa, touches) {
   const list = Array.isArray(touches) ? touches : [];
   if (!list.length || typeof wa?.getLinked1on1Jids !== 'function') return list;
+  const resolved = await Promise.all(
+    list.map(async (t) => {
+      const jid = t?.chatJid;
+      if (!jid || jid.endsWith('@g.us') || jid.endsWith('@imported') || jid === 'status@broadcast') {
+        return [t];
+      }
+      try {
+        const jids = await wa.getLinked1on1Jids(jid);
+        if (Array.isArray(jids) && jids.length) {
+          return jids.filter(Boolean).map((j) => ({ ...t, chatJid: j }));
+        }
+      } catch { /* keep primary */ }
+      return [t];
+    }),
+  );
   const out = [];
   const seen = new Set();
-  for (const t of list) {
-    let jids = [t.chatJid];
-    try {
-      jids = await wa.getLinked1on1Jids(t.chatJid);
-    } catch { /* keep primary */ }
-    for (const jid of jids || []) {
-      if (!jid || seen.has(jid)) continue;
-      seen.add(jid);
-      out.push({ ...t, chatJid: jid });
+  for (const group of resolved) {
+    for (const item of group) {
+      if (!item?.chatJid || seen.has(item.chatJid)) continue;
+      seen.add(item.chatJid);
+      out.push(item);
     }
   }
   return out.length ? out : list;

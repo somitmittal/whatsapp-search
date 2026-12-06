@@ -2229,7 +2229,7 @@ export default class Database {
         if (info.changes === 0 && row.messageId && row.mediaDownloadJson) {
           this.upsertMediaDownloadJsonIfPending(row.messageId, row.mediaDownloadJson);
         }
-        if (info.changes === 0 && row.messageId && row.receiptStatus != null) {
+        if (info.changes === 0 && row.messageId && row.sender === 'You' && row.receiptStatus != null) {
           this.updateMessageReceipt(row.chatJid, row.messageId, row.receiptStatus);
         }
         // History re-sync often re-delivers the same ids; upgrade synthetic bodies like `[Template]`.
