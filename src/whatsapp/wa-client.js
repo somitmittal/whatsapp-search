@@ -11,6 +11,7 @@ import { extname, join } from 'path';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import config from '../config.js';
+import { runWithTenant } from '../storage/tenant-context.js';
 import { normalizeUnixSeconds } from '../utils/timestamp.js';
 import {
     avatarActionForContact,
@@ -232,7 +233,7 @@ function replaceLidPlaceholderWithPn(canonJid, chatName) {
 // ─────────────────────────────────────────────────────────────────────────────
 export default class WaClient {
   constructor({
-    authDir, configFile, onQr, onReady, onMessages, onChatsPreview, onHistorySyncComplete,
+    authDir, configFile, db = null, tenantId = null, onQr, onReady, onMessages, onChatsPreview, onHistorySyncComplete,
     onStatus, onProgress, onSyncActivityChange, onSearchQuery, onDisconnected, onMediaPath, onReaction,
     onResolvedDisplayName, onResolvedSenderName, onUnreadCounts, onMessageRevoked, onMessageEdited,
     onChatAvatar, onMessageReceipt, onLoadPendingMediaStubs, onLoadDeferredLargeVideos, onClearDeferredVideoPath, onMediaNeedsDownload, onMediaSettled,
@@ -240,6 +241,8 @@ export default class WaClient {
   }) {
     this._authDir = authDir || join(config.dataDir, '.baileys_auth');
     this._configFile = configFile || join(config.dataDir, 'wa-config.json');
+    this._db = db;
+    this._tenantId = tenantId;
     this._onQr          = onQr;
     this._onReady       = onReady;
     this._onMessages    = onMessages;
@@ -1301,11 +1304,14 @@ export default class WaClient {
     // an explicit user resync, heal `initialHistorySyncDone: true` so restarts use fast
     // RECENT catch-up instead of looping FULL history requests.
     let initialHistorySyncDone = Boolean(priorCfg.initialHistorySyncDone);
+    const runTenantDb = (fn) => (this._tenantId ? runWithTenant(this._tenantId, fn) : fn());
     if (
       !initialHistorySyncDone
       && !priorCfg.acceptHistoryOnce
       && this._forceFullHistoryOnce !== true
-      && (this._db?.getTotalStats?.().totalMessages || 0) >= 50
+      && (this._db && typeof this._db.getTotalStats === 'function'
+        ? (runTenantDb(() => this._db.getTotalStats()?.totalMessages) || 0) >= 50
+        : false)
     ) {
       initialHistorySyncDone = true;
       saveCfg(this._configFile, { ...priorCfg, initialHistorySyncDone: true });
@@ -2720,7 +2726,9 @@ export default class WaClient {
       if (!cfg.initialHistorySyncDone) return;
       if (typeof this._db?.countStaleChats !== 'function') return;
       const nowSec = Math.floor(Date.now() / 1000);
-      const staleChatCount = this._db.countStaleChats(STALE_CHAT_MAX_AGE_SEC);
+      const staleChatCount = this._tenantId
+        ? runWithTenant(this._tenantId, () => this._db.countStaleChats(STALE_CHAT_MAX_AGE_SEC))
+        : this._db.countStaleChats(STALE_CHAT_MAX_AGE_SEC);
       if (!shouldRequestRecentDaysCatchUp({
         staleChatCount,
         lastSyncAtSec: cfg.lastRecentCatchUpAtSec || 0,

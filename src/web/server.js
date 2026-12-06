@@ -961,6 +961,8 @@ export default class WebServer {
     const waClient = new WaClient({
       authDir,
       configFile: cfgFile,
+      db: this.db,
+      tenantId: tid,
       onQr: (dataUrl) => {
         st.waQrDataUrl = dataUrl;
         st.waState = 'QR_READY';
