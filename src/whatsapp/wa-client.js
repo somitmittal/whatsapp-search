@@ -427,6 +427,8 @@ export default class WaClient {
   /** Persist a new request timestamp; returns the updated cfg for follow-up saves. */
   _recordFullHistoryRequest(cfg = {}) {
     const next = { ...cfg, fullHistoryRequests: [...this._fullHistoryRequestsInWindow(cfg), Date.now()] };
+    // Consume the one-shot flag on open so a missed history batch does not loop FULL forever.
+    delete next.acceptHistoryOnce;
     try {
       saveCfg(this._configFile, next);
     } catch (err) {
