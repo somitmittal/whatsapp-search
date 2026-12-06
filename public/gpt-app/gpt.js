@@ -271,6 +271,8 @@ function setMode(mode) {
     els.waView.hidden = false;
     els.empty.hidden = true;
   } else {
+    const headAvatar = document.getElementById('gpt-head-avatar');
+    if (headAvatar) headAvatar.hidden = true;
     els.waView.hidden = true;
     clearReplyTarget();
     clearEditTarget();
@@ -1485,6 +1487,18 @@ async function openChatTab(jid, name = '', { pushUrl = true, focusMessageId = nu
   setMode('chat');
   refreshStreamingUi();
   els.title.textContent = title;
+  const headAvatar = document.getElementById('gpt-head-avatar');
+  if (headAvatar) {
+    headAvatar.hidden = false;
+    const initial = (title || '?').trim().charAt(0).toUpperCase() || '?';
+    const rowForAvatar = state.chats.find((c) => c.chatJid === jid);
+    if (rowForAvatar?.hasAvatar) {
+      const rev = rowForAvatar.avatarRev ? `?v=${encodeURIComponent(rowForAvatar.avatarRev)}` : '';
+      headAvatar.innerHTML = `<img src="/api/chats/${encodeURIComponent(jid)}/avatar${rev}" alt="" onerror="this.remove()"><span>${initial}</span>`;
+    } else {
+      headAvatar.innerHTML = `<span>${initial}</span>`;
+    }
+  }
   // Clear the unread badge immediately (server /seen also clears live + persisted counts).
   const openedRow = state.chats.find((c) => c.chatJid === jid);
   if (openedRow && openedRow.unreadCount) openedRow.unreadCount = 0;

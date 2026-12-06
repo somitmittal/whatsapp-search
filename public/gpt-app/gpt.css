@@ -2,24 +2,24 @@
 @import url('/css/chat-list.css');
 @import url('/css/chat-messages.css');
 
-/* Light (default) — Cursor-adjacent soft chrome */
+/* Light (default) — WhatsApp Web light palette */
 :root,
 html[data-theme="light"] {
-  --bg: #f3f3f3;
+  --bg: #efeae2;
   --panel: #ffffff;
-  --panel-2: #f0f0f0;
-  --line: #e4e4e4;
-  --fg: #1e1e1e;
-  --fg-2: #5a5a5a;
-  --fg-3: #8a8a8a;
-  --accent: #0f7a5a;
-  --accent-2: #128c63;
-  --user: #d9f5ea;
-  --user-fg: #0b3d2e;
-  --shadow: 0 10px 30px rgba(0, 0, 0, .12);
+  --panel-2: #f0f2f5;
+  --line: #e9edef;
+  --fg: #111b21;
+  --fg-2: #54656f;
+  --fg-3: #667781;
+  --accent: #00a884;
+  --accent-2: #008069;
+  --user: #d9fdd3;
+  --user-fg: #111b21;
+  --shadow: 0 10px 30px rgba(11, 20, 26, .14);
   --tab-active: #ffffff;
-  --tab-idle: #ececec;
-  --danger: #c23b4a;
+  --tab-idle: #e9edef;
+  --danger: #ea0038;
   --radius: 14px;
   --max: 780px;
   --topbar-h: 40px;
@@ -582,10 +582,21 @@ button { font: inherit; color: inherit; }
 .gpt-chats .sidebar-tab-count { font-size: 11px; font-weight: 700; opacity: .7; margin-left: 5px; }
 .gpt-chats .sidebar-tab-count:empty { display: none; }
 .gpt-chats .chat-item {
-  background: var(--panel); border-bottom-color: var(--line);
+  background: var(--panel); border-bottom: 0; padding: 10px 15px;
 }
-.gpt-chats .chat-item:hover { background: var(--panel-2); }
-.gpt-chats .chat-item.active { background: color-mix(in srgb, var(--accent) 12%, var(--panel-2)); }
+.gpt-chats .chat-item .chat-meta {
+  border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: -10px;
+}
+.gpt-chats .chat-item:hover { background: #f5f6f6; }
+.gpt-chats .chat-item.active { background: #f0f2f5; }
+html[data-theme="dark"] .gpt-chats .chat-item:hover { background: #202c33; }
+html[data-theme="dark"] .gpt-chats .chat-item.active { background: #2a3942; }
+.gpt-chats .chat-avatar:not(.has-photo) {
+  background: #dfe5e7; color: #54656f; box-shadow: none;
+}
+html[data-theme="dark"] .gpt-chats .chat-avatar:not(.has-photo) {
+  background: #6b7c85; color: #cfd8dc; box-shadow: none;
+}
 .gpt-chats .chat-name { color: var(--fg); }
 .gpt-chats .chat-date,
 .gpt-chats .chat-preview,
@@ -606,8 +617,21 @@ button { font: inherit; color: inherit; }
 /* Main */
 .gpt-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
 .gpt-main-head {
-  display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  display: flex; align-items: center; gap: 10px; padding: 8px 16px;
   border-bottom: 1px solid var(--line); min-height: 44px; background: var(--panel);
+}
+.gpt-app.mode-chat .gpt-main-head {
+  min-height: 59px; background: var(--panel-2);
+}
+.gpt-head-avatar {
+  position: relative; width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
+  background: #dfe5e7; color: #54656f; font-size: 16px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
+}
+.gpt-head-avatar[hidden] { display: none !important; }
+html[data-theme="dark"] .gpt-head-avatar { background: #6b7c85; color: #cfd8dc; }
+.gpt-head-avatar img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2;
 }
 .gpt-app:not(.chats-hidden) #gpt-chats-open { display: none; }
 .gpt-title { font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
@@ -697,15 +721,28 @@ button { font: inherit; color: inherit; }
 }
 
 /* Open WhatsApp chat transcript + composer follow theme */
+.gpt-wa-view.messages-area,
+.messages-area {
+  background-color: #efeae2;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%230b141a' stroke-opacity='0.045' stroke-width='1.2'%3E%3Ccircle cx='22' cy='22' r='7'/%3E%3Cpath d='M78 18l10 6-4 11-11-3z'/%3E%3Cpath d='M16 82c4-7 13-7 17 0'/%3E%3Crect x='74' y='74' width='14' height='11' rx='3'/%3E%3Cpath d='M52 50l6 6m0-6l-6 6'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 120px 120px;
+}
 html[data-theme="dark"] .gpt-wa-view.messages-area,
 html[data-theme="dark"] .messages-area {
   background-color: #0b141a;
-  background-image:
-    radial-gradient(rgba(255, 255, 255, 0.035) 0.8px, transparent 0.8px),
-    radial-gradient(rgba(255, 255, 255, 0.02) 0.8px, transparent 0.8px);
-  background-size: 18px 18px, 28px 28px;
-  background-position: 0 0, 9px 14px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%23e9edef' stroke-opacity='0.04' stroke-width='1.2'%3E%3Ccircle cx='22' cy='22' r='7'/%3E%3Cpath d='M78 18l10 6-4 11-11-3z'/%3E%3Cpath d='M16 82c4-7 13-7 17 0'/%3E%3Crect x='74' y='74' width='14' height='11' rx='3'/%3E%3Cpath d='M52 50l6 6m0-6l-6 6'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 120px 120px;
 }
+.bubble.in.tail::before {
+  content: ''; position: absolute; top: 0; left: -8px; width: 8px; height: 13px;
+  background: #fff; clip-path: polygon(0 0, 100% 0, 100% 100%);
+}
+.bubble.out.tail::before {
+  content: ''; position: absolute; top: 0; right: -8px; width: 8px; height: 13px;
+  background: #d9fdd3; clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+html[data-theme="dark"] .bubble.in.tail::before { background: #202c33; }
+html[data-theme="dark"] .bubble.out.tail::before { background: #005c4b; }
 .gpt-wa-view.file-drop-active,
 .gpt-wa-composer.file-drop-active { position: relative; }
 .gpt-wa-view.file-drop-active::after,
@@ -810,31 +847,30 @@ html[data-theme="dark"] .wa-picker-quick { border-bottom-color: #2a3942; }
 }
 .gpt-wa-composer .wa-quote-close:hover { background: rgba(11, 20, 26, 0.08); color: var(--fg); }
 .gpt-wa-composer .chat-composer {
-  display: flex; gap: 10px; align-items: center; padding: 10px 14px; background: #f0f2f5;
+  display: flex; gap: 8px; align-items: center; padding: 10px 16px; background: #f0f2f5;
 }
 .gpt-wa-composer .chat-composer input {
-  flex: 1; border: 1px solid var(--line); background: #fff; border-radius: 999px;
-  padding: 10px 14px; font-size: 14px; font-family: inherit; outline: none; min-height: 44px; color: var(--fg);
+  flex: 1; border: 1px solid transparent; background: #ffffff; border-radius: 8px;
+  padding: 9px 14px; font-size: 14.5px; font-family: inherit; outline: none; min-height: 42px; color: var(--fg);
 }
 .gpt-wa-composer .chat-composer input:focus { border-color: #00a884; }
 .gpt-wa-composer .chat-composer button {
-  border: none; border-radius: 999px; font-family: inherit; font-size: 13px; font-weight: 700;
-  cursor: pointer; min-height: 44px; white-space: nowrap; background: #00a884; color: #fff; padding: 10px 16px;
+  border: none; border-radius: 999px; font-family: inherit; font-size: 13px; font-weight: 600;
+  cursor: pointer; min-height: 40px; white-space: nowrap; background: #00a884; color: #fff; padding: 8px 16px;
 }
 .gpt-wa-composer .chat-composer button.composer-attach,
 .gpt-wa-composer .chat-composer button.composer-mic,
 .gpt-wa-composer .chat-composer button.composer-emoji {
-  background: #fff; color: #087e68; border: 2px solid #00a884;
+  background: transparent; color: #54656f; border: none;
   display: inline-flex; align-items: center; justify-content: center;
-  flex: 0 0 44px; width: 44px; min-width: 44px; height: 44px; padding: 0; line-height: 1;
-}
-.gpt-wa-composer .chat-composer button.composer-emoji {
-  color: #54656f; border: 1px solid var(--line);
+  flex: 0 0 40px; width: 40px; min-width: 40px; height: 40px; padding: 0; line-height: 1;
 }
 .gpt-wa-composer .chat-composer button.composer-attach:hover,
-.gpt-wa-composer .chat-composer button.composer-mic:hover { background: #e8edef; }
+.gpt-wa-composer .chat-composer button.composer-mic:hover,
 .gpt-wa-composer .chat-composer button.composer-emoji:hover,
-.gpt-wa-composer .chat-composer button.composer-emoji.is-active { background: #e8edef; color: #00a884; }
+.gpt-wa-composer .chat-composer button.composer-emoji.is-active {
+  background: rgba(11, 20, 26, 0.06); color: #00a884;
+}
 .gpt-wa-composer .file-attachment-chip {
   padding: 4px 14px; font-size: 12.5px;
 }
