@@ -97,6 +97,7 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   isJidGroup,
   isLidUser,
@@ -1334,14 +1335,19 @@ export default class WaClient {
       this._acceptPhoneHistorySync = false;
       console.log('[WA] Steady reconnect — accepting RECENT history (WA Web style), not FULL');
     }
-    let version = [2, 3000, 1015901307];
+    let version = [2, 3000, 1057607588];
     try {
-      // Bounded fetch: this HTTPS call has no timeout inside Baileys, and DNS/TCP
-      // stalls would hang startup before the socket is ever created (log stuck at
-      // the WA_SYNC separator with no "Baileys — WA version" line). 8s cap, then
-      // fall back to the bundled version — a stale version still connects fine.
+      // Bounded fetch: prefer live WA Web sw.js version (fetchLatestBaileysVersion can 404
+      // and fall back to an outdated build that WhatsApp rejects with 405/close).
+      const resolveVersion = async () => {
+        const waWeb = await fetchLatestWaWebVersion().catch(() => null);
+        if (Array.isArray(waWeb?.version) && waWeb.isLatest) return waWeb.version;
+        const baileys = await fetchLatestBaileysVersion().catch(() => null);
+        if (Array.isArray(baileys?.version) && !baileys?.error) return baileys.version;
+        return waWeb?.version || baileys?.version || version;
+      };
       version = await Promise.race([
-        fetchLatestBaileysVersion().then((v) => v.version),
+        resolveVersion(),
         new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 8000)),
       ]).catch(() => version);
     } catch {}
