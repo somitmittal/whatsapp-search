@@ -100,13 +100,17 @@ export function patchChatListCache(tenantState, touches) {
       continue;
     }
     const ts = Number(t.lastMessageTs) || 0;
+    const prevTs = row.lastMessageTs || 0;
+    const isNewer = ts >= prevTs || !row.lastMessagePreview;
     const delta = Number(t.count) || 0;
-    if (ts > 0) row.lastMessageTs = Math.max(row.lastMessageTs || 0, ts);
+    if (ts > 0) row.lastMessageTs = Math.max(prevTs, ts);
     if (delta > 0) row.messageCount = (row.messageCount || 0) + delta;
-    if (t.lastMessagePreview != null) row.lastMessagePreview = t.lastMessagePreview;
-    if (t.lastMessageFromMe != null) row.lastMessageFromMe = !!t.lastMessageFromMe;
-    if (t.lastMessageReceipt !== undefined) row.lastMessageReceipt = t.lastMessageReceipt;
-    if (t.lastMessageId != null) row.lastMessageId = t.lastMessageId;
+    if (isNewer) {
+      if (t.lastMessagePreview != null) row.lastMessagePreview = t.lastMessagePreview;
+      if (t.lastMessageFromMe != null) row.lastMessageFromMe = !!t.lastMessageFromMe;
+      if (t.lastMessageReceipt !== undefined) row.lastMessageReceipt = t.lastMessageReceipt;
+      if (t.lastMessageId != null) row.lastMessageId = t.lastMessageId;
+    }
     if (t.chatName && !row.chatName) row.chatName = t.chatName;
     if (t.unreadCount != null) row.unreadCount = Math.max(0, Number(t.unreadCount) || 0);
   }

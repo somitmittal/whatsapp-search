@@ -1,16 +1,23 @@
 /**
- * Baileys `makeWASocket` replaces `shouldSyncHistoryMessage` with
- * `() => !!syncFullHistory` when the caller leaves it undefined.
+ * History-sync policy aligned with WhatsApp Web / Baileys companion defaults.
  *
- * Accepting history also makes Baileys run a full app-state resync. WhatsApp
- * shows that on the phone as “syncing with WhatsApp Search”. Do it once per
- * linked account. Later reconnects must decline, or every dropped socket
- * raises another notification. Messages that arrive while the app is offline
- * still come through `messages.upsert`.
+ * Baileys replaces `shouldSyncHistoryMessage` with `() => !!syncFullHistory` when
+ * undefined. Official Web accepts RECENT on reconnect and only special-cases FULL:
+ *
+ * - First link / explicit user resync: may request FULL (`syncFullHistory`).
+ * - Steady reconnects: accept RECENT (+ friends) and ON_DEMAND; decline FULL so
+ *   every socket blip does not re-dump the archive / spam “syncing with …”.
+ * - Live traffic while online still arrives via `messages.upsert` (notify/append).
+ * - After long downtime, `shouldRequestRecentDaysCatchUp` soft-reconnects once
+ *   (cooldown) so WhatsApp can deliver RECENT — without flipping requireFullSync.
+ *
+ * Skipping RECENT freezes the archive on the last day the socket was up.
  */
 
 /** proto.HistorySync.HistorySyncType.FULL */
 export const HISTORY_SYNC_TYPE_FULL = 2;
+/** proto.HistorySync.HistorySyncType.RECENT */
+export const HISTORY_SYNC_TYPE_RECENT = 3;
 /** proto.HistorySync.HistorySyncType.ON_DEMAND — reply to our own `fetchMessageHistory`. */
 export const HISTORY_SYNC_TYPE_ON_DEMAND = 6;
 
@@ -146,11 +153,42 @@ export function shouldSyncHistoryMessage(historyMsg, {
   syncFullHistory = false,
   initialHistorySyncDone = false,
 } = {}) {
-  if (syncFullHistory) return true;
+  const syncType = Number(historyMsg?.syncType);
   // On-demand batches only arrive because the user asked (load older / media retry);
   // dropping them made those requests silently do nothing after the first sync.
-  if (Number(historyMsg?.syncType) === HISTORY_SYNC_TYPE_ON_DEMAND) return true;
-  return !initialHistorySyncDone;
+  if (syncType === HISTORY_SYNC_TYPE_ON_DEMAND) return true;
+  // First link or explicit FULL resync window.
+  if (syncFullHistory || !initialHistorySyncDone) return true;
+  // Steady companion (WA Web / Baileys default): take RECENT catch-up, skip FULL.
+  return syncType !== HISTORY_SYNC_TYPE_FULL;
+}
+
+/**
+ * Resolve socket history flags for one connection attempt.
+ * Keeps FULL requireFullSync off steady reconnects (critical for RECENT delivery).
+ */
+export function resolveHistorySyncSocketFlags({
+  initialHistorySyncDone = false,
+  acceptHistoryOnce = false,
+  forceFullHistoryOnce = false,
+  waSyncFullHistory = true,
+} = {}) {
+  const isInitialSync = !initialHistorySyncDone;
+  const isExplicitResync = Boolean(acceptHistoryOnce) || forceFullHistoryOnce === true;
+  // FULL archive only for first link (when enabled) or user/recovery resync —
+  // never because the env default stayed true across ordinary reconnects.
+  const wantFullHistory = Boolean(
+    isExplicitResync || (isInitialSync && waSyncFullHistory),
+  );
+  const acceptPhoneHistorySync = Boolean(isExplicitResync || isInitialSync);
+  return {
+    isInitialSync,
+    isExplicitResync,
+    wantFullHistory,
+    acceptPhoneHistorySync,
+    /** Passed through to shouldSyncHistoryMessage as initialHistorySyncDone. */
+    policyInitialHistorySyncDone: Boolean(initialHistorySyncDone) && !isExplicitResync,
+  };
 }
 
 /**

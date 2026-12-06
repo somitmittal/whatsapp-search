@@ -1,6 +1,7 @@
 import { describe, expect, test } from '@jest/globals';
 import {
   HISTORY_SYNC_TYPE_FULL,
+  HISTORY_SYNC_TYPE_RECENT,
   evaluatePhoneHistoryQuota,
   filterRowsByRetention,
   fullHistoryBackoffSec,
@@ -8,6 +9,7 @@ import {
   PHONE_HISTORY_GLOBAL_MIN_GAP_MS,
   PHONE_HISTORY_MAX_PER_HOUR,
   PHONE_HISTORY_DEFAULT_COUNT,
+  resolveHistorySyncSocketFlags,
   shouldRequestRecentDaysCatchUp,
   shouldSyncHistoryMessage,
   HISTORY_SYNC_TYPE_ON_DEMAND,
@@ -15,17 +17,18 @@ import {
 
 describe('shouldSyncHistoryMessage', () => {
   test('accepts the first link so the initial archive can be stored', () => {
-    expect(shouldSyncHistoryMessage({ syncType: 3 })).toBe(true);
+    expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_RECENT })).toBe(true);
     expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_FULL })).toBe(true);
     expect(shouldSyncHistoryMessage({})).toBe(true);
   });
 
-  test('declines every later reconnect so the phone is not notified again', () => {
+  test('steady reconnect accepts RECENT but declines FULL (WA Web / Baileys default)', () => {
     const opts = { initialHistorySyncDone: true };
-    expect(shouldSyncHistoryMessage({ syncType: 3 }, opts)).toBe(false);
-    expect(shouldSyncHistoryMessage({ syncType: 'RECENT' }, opts)).toBe(false);
+    expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_RECENT }, opts)).toBe(true);
+    expect(shouldSyncHistoryMessage({ syncType: 3 }, opts)).toBe(true);
     expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_FULL }, opts)).toBe(false);
-    expect(shouldSyncHistoryMessage({}, opts)).toBe(false);
+    // Unknown / non-FULL types stay accepted (bootstrap leftovers, push names, etc.).
+    expect(shouldSyncHistoryMessage({}, opts)).toBe(true);
   });
 
   test('still accepts ON_DEMAND replies to our own fetchMessageHistory after the first sync', () => {
@@ -35,9 +38,46 @@ describe('shouldSyncHistoryMessage', () => {
 
   test('an explicit full-history override still accepts sync', () => {
     expect(shouldSyncHistoryMessage(
-      { syncType: 'RECENT' },
+      { syncType: HISTORY_SYNC_TYPE_RECENT },
       { syncFullHistory: true, initialHistorySyncDone: true },
     )).toBe(true);
+    expect(shouldSyncHistoryMessage(
+      { syncType: HISTORY_SYNC_TYPE_FULL },
+      { syncFullHistory: true, initialHistorySyncDone: true },
+    )).toBe(true);
+  });
+});
+
+describe('resolveHistorySyncSocketFlags', () => {
+  test('first link with WA_SYNC_FULL_HISTORY requests FULL', () => {
+    const f = resolveHistorySyncSocketFlags({
+      initialHistorySyncDone: false,
+      waSyncFullHistory: true,
+    });
+    expect(f.wantFullHistory).toBe(true);
+    expect(f.acceptPhoneHistorySync).toBe(true);
+    expect(f.policyInitialHistorySyncDone).toBe(false);
+  });
+
+  test('steady reconnect never sets requireFullSync even when env default is true', () => {
+    const f = resolveHistorySyncSocketFlags({
+      initialHistorySyncDone: true,
+      waSyncFullHistory: true,
+    });
+    expect(f.wantFullHistory).toBe(false);
+    expect(f.acceptPhoneHistorySync).toBe(false);
+    expect(f.policyInitialHistorySyncDone).toBe(true);
+  });
+
+  test('explicit resync forces FULL window', () => {
+    const f = resolveHistorySyncSocketFlags({
+      initialHistorySyncDone: true,
+      acceptHistoryOnce: true,
+      waSyncFullHistory: false,
+    });
+    expect(f.isExplicitResync).toBe(true);
+    expect(f.wantFullHistory).toBe(true);
+    expect(f.policyInitialHistorySyncDone).toBe(false);
   });
 });
 

@@ -1242,13 +1242,17 @@ function applyGptChatTouches(touches) {
     const ch = state.chats.find((c) => c.chatJid === jid);
     if (!ch) continue;
     const ts = Number(t.lastMessageTs) || 0;
+    const prevTs = ch.lastMessageTs || 0;
+    const isNewer = ts >= prevTs || !ch.lastMessagePreview;
     const delta = Number(t.count) || 0;
-    if (ts > 0) ch.lastMessageTs = Math.max(ch.lastMessageTs || 0, ts);
+    if (ts > 0) ch.lastMessageTs = Math.max(prevTs, ts);
     if (delta > 0) ch.messageCount = (ch.messageCount || 0) + delta;
-    if (t.lastMessagePreview != null) ch.lastMessagePreview = t.lastMessagePreview;
-    if (t.lastMessageFromMe != null) ch.lastMessageFromMe = !!t.lastMessageFromMe;
-    if (t.lastMessageReceipt !== undefined) ch.lastMessageReceipt = t.lastMessageReceipt;
-    if (t.lastMessageId != null) ch.lastMessageId = t.lastMessageId;
+    if (isNewer) {
+      if (t.lastMessagePreview != null) ch.lastMessagePreview = t.lastMessagePreview;
+      if (t.lastMessageFromMe != null) ch.lastMessageFromMe = !!t.lastMessageFromMe;
+      if (t.lastMessageReceipt !== undefined) ch.lastMessageReceipt = t.lastMessageReceipt;
+      if (t.lastMessageId != null) ch.lastMessageId = t.lastMessageId;
+    }
     if (t.chatName && (!ch.chatName || ch.chatName.includes('@'))) ch.chatName = t.chatName;
     if (t.unreadCount != null && jid !== state.activeChatJid) {
       ch.unreadCount = Math.max(0, Number(t.unreadCount) || 0);
@@ -1314,8 +1318,9 @@ async function prewarmTopChats() {
       const res = await fetch(`/api/messages?chatJid=${encodeURIComponent(c.chatJid)}&limit=40&offset=0`, { headers: authHeaders() });
       if (!res.ok) continue;
       const data = await res.json();
-      if (Array.isArray(data.messages) && !state.chatMessages.has(c.chatJid)) {
-        state.chatMessages.set(c.chatJid, data.messages);
+      const msgs = Array.isArray(data) ? data : data?.messages;
+      if (Array.isArray(msgs) && !state.chatMessages.has(c.chatJid)) {
+        state.chatMessages.set(c.chatJid, msgs);
       }
     } catch { /* non-fatal */ }
   }

@@ -45,6 +45,9 @@ import {
   HISTORY_SYNC_TYPE_ON_DEMAND,
   PHONE_HISTORY_DEFAULT_COUNT,
   PHONE_HISTORY_INFLIGHT_MS,
+  STALE_CHAT_MAX_AGE_SEC,
+  resolveHistorySyncSocketFlags,
+  shouldRequestRecentDaysCatchUp,
   shouldSyncHistoryMessage,
 } from './history-sync-policy.js';
 import { isHistorySyncInFlight } from './ingestion-gate.js';
@@ -286,6 +289,8 @@ export default class WaClient {
     this._historyProgress = null;
     this._syncDoneTimer = null;
     this._historyDone   = false;
+    /** Prevents stacking multiple RECENT soft-reconnect timers. */
+    this._recentCatchUpScheduled = false;
     /**
      * True only between `connection: 'open'` and the end of that connection's history sync.
      * Without it a client that is merely constructed, showing a QR nobody scans, or stuck in
@@ -1295,35 +1300,39 @@ export default class WaClient {
     // Important: do NOT auto-flip `initialHistorySyncDone` here when creds exist.
     // After a QR scan Baileys reconnects with saved creds while the flag is still
     // false — treating that as “already synced” skipped the entire archive (empty chats).
-    let syncFullHistoryOnce = false;
-    const isInitialSync = !priorCfg.initialHistorySyncDone;
-    const isExplicitResync = Boolean(priorCfg.acceptHistoryOnce) || this._forceFullHistoryOnce === true;
-
-    if (isExplicitResync || isInitialSync) {
-      syncFullHistoryOnce = true;
-    }
+    let flags = resolveHistorySyncSocketFlags({
+      initialHistorySyncDone: Boolean(priorCfg.initialHistorySyncDone),
+      acceptHistoryOnce: Boolean(priorCfg.acceptHistoryOnce),
+      forceFullHistoryOnce: this._forceFullHistoryOnce === true,
+      waSyncFullHistory: config.waSyncFullHistory,
+    });
+    const { isInitialSync, isExplicitResync } = flags;
     // Paced acceptance: user-initiated resyncs and initial pairings always run immediately;
-    // automated zero-touch retries wait out the backoff gap first, then retry automatically.
+    // automated zero-touch FULL retries wait out the backoff gap first, then retry.
     // Initial sync and explicit user resyncs must NEVER be held back by backoff.
     const forcedByUser = this._forceFullHistoryOnce === true || isExplicitResync || isInitialSync;
     const waitingMs = forcedByUser ? 0 : this._fullHistoryRemainingWaitMs(priorCfg);
-    if (waitingMs > 0) {
+    if (waitingMs > 0 && (isExplicitResync || isInitialSync)) {
       this._acceptPhoneHistorySync = false;
-      syncFullHistoryOnce = false;
+      flags = {
+        ...flags,
+        wantFullHistory: false,
+        acceptPhoneHistorySync: false,
+        policyInitialHistorySyncDone: true,
+      };
       console.warn(`[WA] Holding phone history request ${Math.round(waitingMs / 1000)}s (pacing recent sync attempts — no repeat alert storm)`);
       this._scheduleHistoryRetry(waitingMs);
     } else if (isExplicitResync) {
       this._forceFullHistoryOnce = false;
       this._acceptPhoneHistorySync = true;
-      syncFullHistoryOnce = true;
       console.log('[WA] Accepting phone history sync (one-shot FULL resync)');
     } else if (isInitialSync) {
       this._forceFullHistoryOnce = false;
       this._acceptPhoneHistorySync = true;
-      syncFullHistoryOnce = true;
       console.log('[WA] Accepting phone history sync (initial / recovery)');
     } else {
       this._acceptPhoneHistorySync = false;
+      console.log('[WA] Steady reconnect — accepting RECENT history (WA Web style), not FULL');
     }
     let version = [2, 3000, 1015901307];
     try {
@@ -1339,7 +1348,8 @@ export default class WaClient {
     console.log(`[WA] Baileys — WA version ${version.join('.')}`);
     this._setState('LOADING', 'Connecting to WhatsApp…');
 
-    const wantFullHistory = Boolean(config.waSyncFullHistory || syncFullHistoryOnce);
+    const wantFullHistory = flags.wantFullHistory;
+    const policyInitialHistorySyncDone = flags.policyInitialHistorySyncDone;
     this._sock = makeWASocket({
       version,
       logger: P({ level: 'silent' }),
@@ -1352,11 +1362,10 @@ export default class WaClient {
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
       syncFullHistory: wantFullHistory,
-      // One history acceptance per linked account. Reconnects decline so the phone
-      // does not raise “syncing with WhatsApp Search” on every socket drop.
+      // Steady reconnects: RECENT yes, FULL no (see history-sync-policy.js).
       shouldSyncHistoryMessage: (msg) => shouldSyncHistoryMessage(msg, {
         syncFullHistory: wantFullHistory,
-        initialHistorySyncDone: !this._acceptPhoneHistorySync,
+        initialHistorySyncDone: policyInitialHistorySyncDone,
       }),
       /**
        * Linked-device label on your phone (Settings → Linked devices).
@@ -2652,10 +2661,11 @@ export default class WaClient {
     this._historyDone = true;
     this._acceptPhoneHistorySync = false;
     if (!cfg.initialHistorySyncDone) {
-      // Only lock out future phone history once we actually saw sync traffic or messages.
+      // Only lock out future FULL requireFullSync once we actually saw sync traffic or messages.
+      // Steady reconnects still accept RECENT (WA Web style).
       if (this._totalMsgs > 0 || (this._historyEventsSeen || 0) > 0) {
         saveCfg(this._configFile, { ...cfg, initialHistorySyncDone: true });
-        console.log('[WA] Initial history sync recorded — later reconnects will not notify the phone');
+        console.log('[WA] Initial history sync recorded — later reconnects take RECENT, not FULL');
       } else {
         console.warn('[WA] Sync finished with no history — leaving flag clear so a later reconnect can retry');
       }
@@ -2675,6 +2685,66 @@ export default class WaClient {
     try { this._onHistorySyncComplete?.(); } catch (e) {
       console.warn('[WA] onHistorySyncComplete:', e.message);
     }
+    // After downtime the upsert buffer may be empty — one paced RECENT soft-reconnect.
+    this._maybeRequestRecentCatchUp();
+  }
+
+  /**
+   * If many chats' newest local message is older than STALE_CHAT_MAX_AGE, soft-reconnect
+   * once (cooldown) so WhatsApp can deliver RECENT — without forcing FULL.
+   */
+  _maybeRequestRecentCatchUp() {
+    try {
+      if (this._destroyed || this._recentCatchUpScheduled) return;
+      const cfg = loadCfg(this._configFile);
+      if (!cfg.initialHistorySyncDone) return;
+      if (typeof this._db?.countStaleChats !== 'function') return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const staleChatCount = this._db.countStaleChats(STALE_CHAT_MAX_AGE_SEC);
+      if (!shouldRequestRecentDaysCatchUp({
+        staleChatCount,
+        lastSyncAtSec: cfg.lastRecentCatchUpAtSec || 0,
+        nowSec,
+      })) return;
+      this._recentCatchUpScheduled = true;
+      saveCfg(this._configFile, { ...cfg, lastRecentCatchUpAtSec: nowSec });
+      console.log(
+        `[WA] Mirror lag detected (${staleChatCount} stale chats) — soft reconnect for RECENT catch-up`,
+      );
+      setTimeout(() => {
+        this._recentCatchUpScheduled = false;
+        void this.requestRecentCatchUp();
+      }, 1500);
+    } catch (e) {
+      console.warn('[WA] recent catch-up check:', e?.message || e);
+    }
+  }
+
+  /**
+   * Soft-reconnect without clearing initialHistorySyncDone / forcing FULL.
+   * Steady-socket flags then accept RECENT the way WhatsApp Web does after downtime.
+   */
+  async requestRecentCatchUp() {
+    if (this._destroyed) return;
+    this._historyDone = false;
+    this._historyEventsSeen = 0;
+    this._totalMsgs = 0;
+    clearTimeout(this._syncDoneTimer);
+    clearTimeout(this._historyRetryTimer);
+    this._historyRetryTimer = null;
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this._suppressReconnectOnce = true;
+    const sock = this._sock;
+    this._sock = null;
+    if (sock) {
+      try { sock.end(new Error('recent-catchup')); } catch { /* ignore */ }
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    this._suppressReconnectOnce = false;
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    if (!this._destroyed && !this._sock) await this._connect();
   }
 
   /**
@@ -2932,7 +3002,12 @@ export default class WaClient {
       const a = existing;
       const b = row;
       const mc = (a.messageCount || 0) + (b.messageCount || 0);
-      const lastTs = Math.max(a.lastMessageTs || 0, b.lastMessageTs || 0);
+      const aTs = a.lastMessageTs || 0;
+      const bTs = b.lastMessageTs || 0;
+      const lastTs = Math.max(aTs, bTs);
+      const aHasMsg = (a.messageCount || 0) > 0 && !a.awaitingSync;
+      const bHasMsg = (b.messageCount || 0) > 0 && !b.awaitingSync;
+      const newest = (bTs > aTs || (bTs === aTs && bHasMsg && !aHasMsg)) ? b : a;
       const sumT = (a.summarizedThreads || 0) + (b.summarizedThreads || 0);
       const totT = (a.totalThreads || 0) + (b.totalThreads || 0);
       const searchIndexPct =
@@ -2947,6 +3022,12 @@ export default class WaClient {
         sidebarTab: sidebarTabForJid(canon),
         messageCount: mc,
         lastMessageTs: lastTs,
+        lastMessageId: newest.lastMessageId ?? a.lastMessageId ?? null,
+        lastMessagePreview: newest.lastMessagePreview || a.lastMessagePreview || '',
+        lastMessageFromMe: newest.lastMessagePreview ? newest.lastMessageFromMe : a.lastMessageFromMe,
+        lastMessageReceipt: newest.lastMessagePreview ? newest.lastMessageReceipt : a.lastMessageReceipt,
+        awaitingSync: Boolean(a.awaitingSync && b.awaitingSync && mc === 0),
+        unreadCount: Math.max(a.unreadCount || 0, b.unreadCount || 0),
         summarizedThreads: sumT,
         totalThreads: totT,
         searchIndexPct,
@@ -2955,16 +3036,11 @@ export default class WaClient {
         participantCount: Math.max(a.participantCount || 0, b.participantCount || 0),
       });
     }
-    const rank = (c) => {
-      const lm = c.lastMessageTs || 0;
-      const n = Math.max(1, c.messageCount || 0);
-      return lm * Math.log1p(n);
-    };
     return [...merged.values()].sort((a, b) => {
-      const ra = rank(a);
-      const rb = rank(b);
-      if (rb !== ra) return rb - ra;
-      return (b.lastMessageTs || 0) - (a.lastMessageTs || 0);
+      const ta = a.lastMessageTs || 0;
+      const tb = b.lastMessageTs || 0;
+      if (tb !== ta) return tb - ta;
+      return (b.messageCount || 0) - (a.messageCount || 0);
     });
   }
 

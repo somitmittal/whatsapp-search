@@ -110,8 +110,10 @@ const config = {
     (process.env.MEDIA_INDEX_MODEL || process.env.GEMINI_MODEL || (onRender ? 'gemini-3.8-flash' : 'llama3.2:3b')).trim(),
 
   /**
-   * Baileys history dump. Default `true` so the complete archive across all chats is synced.
-   * Can be disabled by setting `WA_SYNC_FULL_HISTORY=false`.
+   * Baileys FULL history on first link / explicit resync only (default `true`).
+   * Steady reconnects always ingest RECENT without requireFullSync — see
+   * `resolveHistorySyncSocketFlags`. Set `WA_SYNC_FULL_HISTORY=false` to skip FULL
+   * even on first pairing (RECENT-only bootstrap).
    */
   waSyncFullHistory: (() => {
     const v = String(process.env.WA_SYNC_FULL_HISTORY ?? '').trim().toLowerCase();

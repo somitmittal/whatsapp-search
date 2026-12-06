@@ -173,13 +173,13 @@ describe('Human QA E2E: Ingestion Optimization & Anti-Notification Gate', () => 
       expect(hourlyCap.code).toBe('HOURLY_CAP');
     });
 
-    test('shouldSyncHistoryMessage accepts initial link and ON_DEMAND, but rejects subsequent reconnects', () => {
+    test('shouldSyncHistoryMessage accepts initial link; steady reconnect takes RECENT not FULL', () => {
       // First link: must accept history
       expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_FULL }, { initialHistorySyncDone: false })).toBe(true);
 
-      // Subsequent reconnect: MUST reject full sync so phone is not alerted on every restart
+      // Subsequent reconnect: decline FULL (no archive re-dump / alert storm) but accept RECENT
       expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_FULL }, { initialHistorySyncDone: true })).toBe(false);
-      expect(shouldSyncHistoryMessage({ syncType: 3 }, { initialHistorySyncDone: true })).toBe(false);
+      expect(shouldSyncHistoryMessage({ syncType: 3 }, { initialHistorySyncDone: true })).toBe(true);
 
       // On-demand message reply to user request: accepted even after initial sync is done
       expect(shouldSyncHistoryMessage({ syncType: HISTORY_SYNC_TYPE_ON_DEMAND }, { initialHistorySyncDone: true })).toBe(true);

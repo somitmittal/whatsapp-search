@@ -2772,6 +2772,36 @@ export default class Database {
   /**
    * Completeness metrics for live WhatsApp sync & media backfill (excludes @imported and low-priority feeds).
    */
+  /**
+   * Chats whose newest stored message is older than `maxAgeSec` (unix seconds age).
+   * Used to decide whether a RECENT soft-reconnect catch-up is warranted.
+   */
+  countStaleChats(maxAgeSec = 36 * 3600) {
+    const t = getCurrentTenantId();
+    const age = Math.max(0, Math.floor(Number(maxAgeSec) || 0));
+    const cutoff = Math.floor(Date.now() / 1000) - age;
+    const liveFilter = `
+      chat_jid NOT LIKE '%@imported'
+      AND chat_jid != 'status@broadcast'
+      AND chat_jid NOT LIKE '%@broadcast'
+      AND chat_jid NOT LIKE '%@newsletter'
+      AND chat_jid NOT LIKE '%@bot'
+    `;
+    try {
+      return Number(this._db.prepare(`
+        SELECT COUNT(*) AS c FROM (
+          SELECT chat_jid, MAX(timestamp) AS mx
+          FROM messages
+          WHERE tenant_id = ? AND ${liveFilter}
+          GROUP BY chat_jid
+          HAVING mx > 0 AND mx < ?
+        )
+      `).get(t, cutoff)?.c || 0);
+    } catch {
+      return 0;
+    }
+  }
+
   getSyncCompletenessStats() {
     const t = getCurrentTenantId();
     const liveFilter = `
