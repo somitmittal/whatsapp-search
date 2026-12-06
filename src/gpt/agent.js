@@ -6,7 +6,7 @@ import {
   dropUnsupportedMessageQuotes,
   verifyCitedClaims,
 } from '../search/grounding.js';
-import { GPT_LIMITS } from './limits.js';
+import { estimateTokens, GPT_LIMITS } from './limits.js';
 import { messageBody } from './retrieval.js';
 import { resolveQualityTier } from './quality-tier.js';
 
@@ -21,6 +21,19 @@ function stripToolCallLines(text) {
     .filter((l) => !CALL_RE.test(l) && !/^\s*Tools\s+CALL\b/i.test(l))
     .join('\n')
     .trim();
+}
+
+/** Below this a tool result is too thin to help; answer from what is already in context. */
+const MIN_TOOL_RESULT_TOKENS = 200;
+
+/**
+ * Tokens still free in a managed context window after the prompt so far and the answer
+ * reserve. Unmanaged windows (cloud providers) report Infinity.
+ */
+export function windowRoom(messages, numCtx, answerTokens) {
+  if (!numCtx) return Infinity;
+  const used = estimateTokens((messages || []).map((m) => m.content).join('\n'));
+  return Math.max(0, numCtx - used - answerTokens);
 }
 
 export class AbortedError extends Error {
@@ -221,7 +234,7 @@ export async function runAgent({
     const callSig = JSON.stringify(calls);
     if (calls.length && (callSig === prevCallSig || seenCallSigs.has(callSig))) {
       messages.push({ role: 'user', content: 'You repeated tool calls you already ran. Answer now from what you already have.' });
-      const finalStep = await streamStep(provider, messages, { emit, signal });
+      const finalStep = await streamStep(provider, messages, { emit, signal, maxTokens: answerTokens });
       answer = stripToolCallLines(finalStep.text);
       if (!finalStep.streamed && answer) emit?.({ type: 'delta', text: answer });
       break;
@@ -237,7 +250,15 @@ export async function runAgent({
     if (streamed) emit?.({ type: 'reset' });
 
     messages.push({ role: 'assistant', content: calls.map((c) => `CALL ${JSON.stringify({ tool: c.name, args: c.args })}`).join('\n') });
-    const budget = Math.floor((ctx?.contextTokens || GPT_LIMITS.contextTokens) / calls.length);
+    const room = windowRoom(messages, ctx?.numCtx, answerTokens);
+    const budget = Math.floor(Math.min(ctx?.contextTokens || GPT_LIMITS.contextTokens, room) / calls.length);
+    if (budget < MIN_TOOL_RESULT_TOKENS) {
+      messages.push({ role: 'user', content: 'The context window is full. Answer now from what you already have — no CALL lines.' });
+      const finalStep = await streamStep(provider, messages, { emit, signal, maxTokens: answerTokens });
+      answer = stripToolCallLines(finalStep.text);
+      if (!finalStep.streamed && answer) emit?.({ type: 'delta', text: answer });
+      break;
+    }
     const results = await Promise.all(calls.map(async (call) => {
       if (ctx?.scopeChatName && (call.name === 'search' || call.name === 'read' || call.name === 'summaries')) {
         if (!call.args) call.args = {};

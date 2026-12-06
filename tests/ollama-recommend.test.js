@@ -9,6 +9,8 @@ import {
   resolveStartupOllamaModel,
   isAutoDownloadModel,
   numCtxForBudget,
+  macAvailableRamFromPressure,
+  estimatedMinBudgetGb,
 } from '../src/llm/ollama-recommend.js';
 
 describe('ollama-recommend', () => {
@@ -91,10 +93,26 @@ describe('ollama-recommend', () => {
     expect(resolved.reason).toBe('await-confirm');
   });
 
-  test('numCtx scales down on tight budgets', () => {
-    expect(numCtxForBudget(10)).toBe(4096);
-    expect(numCtxForBudget(5)).toBe(2048);
-    expect(numCtxForBudget(2)).toBe(1536);
+  test('numCtx keeps room for the Ask AI prompt and only shrinks on tight budgets', () => {
+    expect(numCtxForBudget(10)).toBe(8192);
+    expect(numCtxForBudget(3)).toBe(8192);
+    expect(numCtxForBudget(2)).toBe(4096);
+    expect(numCtxForBudget(0.4)).toBe(2048);
+  });
+
+  test('mac available RAM comes from the memory_pressure free percentage', () => {
+    const out = 'The system has 17179869184 (1048576 pages with a page size of 16384).\n'
+      + 'System-wide memory free percentage: 48%';
+    expect(macAvailableRamFromPressure(out, 16)).toBe(7.7);
+    expect(macAvailableRamFromPressure('no percentage here', 16)).toBeNull();
+  });
+
+  test('untiered models get a budget estimate from their parameter count', () => {
+    expect(estimatedMinBudgetGb('qwen2.5:3b')).toBe(3.5);
+    expect(estimatedMinBudgetGb('llama3.2:3b')).toBe(5);
+    expect(estimatedMinBudgetGb('qwen2.5:7b')).toBe(10);
+    expect(estimatedMinBudgetGb('llama3.2:1b')).toBe(0);
+    expect(estimatedMinBudgetGb('mystery-model')).toBeNull();
   });
 
   test('tiers are ordered largest-first', () => {

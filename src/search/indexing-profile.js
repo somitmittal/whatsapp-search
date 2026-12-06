@@ -1,6 +1,6 @@
 import config from '../config.js';
-import { MODEL_TIERS, numCtxForBudget } from '../llm/ollama-recommend.js';
-import { OLLAMA_DEFAULT_KEEP_ALIVE_SEC, OLLAMA_DEFAULT_NUM_CTX } from '../llm/ollama.js';
+import { MODEL_TIERS } from '../llm/ollama-recommend.js';
+import { OLLAMA_DEFAULT_KEEP_ALIVE_SEC, resolveOllamaNumCtx } from '../llm/ollama.js';
 
 /** Same ≤4B heuristic DailySummaryService already uses for local concurrency. */
 export function isSmallLocalModel(modelName) {
@@ -28,11 +28,12 @@ export function resolveOllamaIndexingModel(configuredModel) {
   return recommendedLocalIndexModel();
 }
 
-/** Cap at the 4GB-tier context from `numCtxForBudget`; never raise above OLLAMA_NUM_CTX. */
+/**
+ * Same window as every other call: a different `num_ctx` for a model that Ask AI also
+ * uses forces Ollama to reload it, and the window only reserves KV — it adds no compute.
+ */
 export function localSummaryNumCtx() {
-  const envCtx = Number(process.env.OLLAMA_NUM_CTX);
-  const configured = envCtx > 0 ? envCtx : OLLAMA_DEFAULT_NUM_CTX;
-  return Math.min(configured, numCtxForBudget(4));
+  return resolveOllamaNumCtx();
 }
 
 export function localSummaryLlmExtras() {

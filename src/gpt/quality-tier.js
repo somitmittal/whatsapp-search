@@ -2,7 +2,7 @@
  * Ask AI quality tiers — balance latency (small local models) vs depth (cloud/large).
  *
  * Tier A (everyone): cheap deterministic upgrades (entity routing, window pack, gated prompt, Hinglish).
- * Tier B (local/small): conditional LLM decompose + rule-based claim verify.
+ * Tier B (local/small): heuristic decompose only + rule-based claim verify.
  * Tier C (cloud/large): always LLM decompose + LLM verify pass + larger budgets.
  */
 
@@ -36,10 +36,12 @@ export function resolveQualityTier(provider) {
     if (LARGE_MODEL_RE.test(model) && !SMALL_OLLAMA_RE.test(model)) {
       return { letter: 'C', label: 'local-large', useLlmDecompose: 'always', useLlmVerify: true, ruleClaimVerify: true };
     }
+    // A small local model needs 5-8s for the ~250-token decompose JSON — always past the
+    // decompose timeout, and the orphaned generation then slows the real answer.
     return {
       letter: 'B',
       label: 'local-small',
-      useLlmDecompose: 'conditional',
+      useLlmDecompose: 'never',
       useLlmVerify: false,
       ruleClaimVerify: true,
     };

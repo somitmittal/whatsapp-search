@@ -45,7 +45,7 @@ describe('E2E QA fixes', () => {
     expect(local.compactPrompt).toBe(true);
     expect(local.qualityTier.letter).toBe('B');
 
-    const cloud = budgetsForProvider({ name: 'groq', model: 'llama-3.3-70b-versatile' }, mockDb);
+    const cloud = budgetsForProvider({ name: 'openrouter', model: 'google/gemma-4-31b-it:free' }, mockDb);
     expect(cloud.contextTokens).toBe(GPT_LIMITS.tierC.contextTokens);
     expect(cloud.compactPrompt).toBe(false);
     expect(cloud.qualityTier.letter).toBe('C');

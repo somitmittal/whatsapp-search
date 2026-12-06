@@ -2634,6 +2634,14 @@ export default class WebServer {
       }
     });
 
+    // Preload the local model when Ask AI opens so the first question skips the cold load.
+    this._app.post('/api/gpt/warm', (_req, res) => {
+      const provider = this._gpt?.getProvider?.();
+      const warming = typeof provider?.warmUp === 'function';
+      if (warming) void provider.warmUp();
+      return res.json({ ok: true, warming });
+    });
+
     this._app.get('/api/gpt/models', async (_req, res) => {
       try {
         return res.json(await this._gpt.listModels());

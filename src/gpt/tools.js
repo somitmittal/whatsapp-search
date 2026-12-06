@@ -10,6 +10,7 @@ import {
   parseDay,
 } from './retrieval.js';
 import { decomposeQuery } from './query-decomposer.js';
+import { resolveQualityTier } from './quality-tier.js';
 import { skillCommand } from '../skills/parse-invocation.js';
 import { SYSTEM_SKILLS } from '../skills/system-skills.js';
 import { validateWebSearchQuery } from './web-search-guard.js';
@@ -75,16 +76,21 @@ export function createToolbox({ db, embeddings, directory, runSkill = null, medi
   const label = (chat, ref) => (chat ? chat.chatName : ref);
 
   return {
-    async search(args, budget) {
+    async search(args, budget, ctx = null) {
       const query = String(args.query || '').trim();
       if (!query) return { text: 'search needs a "query".' };
       const chat = chatOrNull(args.chat);
       if (args.chat && !chat) return { text: `No chat matches "${args.chat}". Try the chats tool.` };
       const { startTs, endTs } = dayRange(args);
 
-      const provider = typeof getProvider === 'function' ? getProvider() : null;
+      // The conversation's model, not the app default; heuristic-only where the tier says so.
+      const turnProvider = typeof ctx?.resolveProvider === 'function'
+        ? await ctx.resolveProvider().catch(() => null)
+        : null;
+      const provider = turnProvider || (typeof getProvider === 'function' ? getProvider() : null);
+      const tier = ctx?.qualityTier || resolveQualityTier(provider);
       const intent = await decomposeQuery(query, {
-        provider,
+        provider: tier.useLlmDecompose === 'never' ? null : provider,
         currentChatName: chat?.chatName || null,
         directory,
       }).catch(() => null);

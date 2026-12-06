@@ -8,10 +8,29 @@ const HEALTH_CACHE_MS = 30_000;
 const START_COOLDOWN_MS = 15_000;
 const PULL_COOLDOWN_MS = 30_000;
 
-/** Existing provider default when `OLLAMA_KEEP_ALIVE` is unset. */
-export const OLLAMA_DEFAULT_KEEP_ALIVE_SEC = 300;
-/** Existing `/api/chat` fallback when `OLLAMA_NUM_CTX` is unset. */
+/** Provider default when `OLLAMA_KEEP_ALIVE` is unset — a cold load costs ~4s per question. */
+export const OLLAMA_DEFAULT_KEEP_ALIVE_SEC = 1800;
+/** `/api/chat` fallback when `OLLAMA_NUM_CTX` is unset. */
 export const OLLAMA_DEFAULT_NUM_CTX = 4096;
+
+/**
+ * The context window every default call uses. Ask AI budgets must read the same value:
+ * Ollama silently drops the head of a prompt longer than `num_ctx`, and a different
+ * `num_ctx` for the same model forces a full reload.
+ */
+export function resolveOllamaNumCtx() {
+  return Number(process.env.OLLAMA_NUM_CTX) || OLLAMA_DEFAULT_NUM_CTX;
+}
+
+/** Server env for an `ollama serve` we spawn ourselves; explicit user env always wins. */
+export function ollamaServeEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  // One user: a chat turn plus one background job. Each slot reserves its own KV cache.
+  // A q8_0 KV cache saves a little more memory but measured ~10% slower on Apple Metal.
+  if (!env.OLLAMA_NUM_PARALLEL) env.OLLAMA_NUM_PARALLEL = '2';
+  if (!env.OLLAMA_FLASH_ATTENTION) env.OLLAMA_FLASH_ATTENTION = '1';
+  return env;
+}
 
 /** Thrown when the chosen local tag is not installed — UI offers a one-click download. */
 export class OllamaModelMissingError extends Error {
@@ -103,7 +122,7 @@ export default class OllamaProvider {
       stream: false,
       keep_alive: options.keepAlive ?? this._keepAlive,
       options: {
-        num_ctx: options.numCtx ?? (Number(process.env.OLLAMA_NUM_CTX) || OLLAMA_DEFAULT_NUM_CTX),
+        num_ctx: options.numCtx ?? resolveOllamaNumCtx(),
         num_predict: options.maxTokens ?? 2048,
         temperature: options.temperature ?? 0.3,
       },
@@ -126,12 +145,38 @@ export default class OllamaProvider {
       stream: true,
       keep_alive: options.keepAlive ?? this._keepAlive,
       options: {
-        num_ctx: options.numCtx ?? (Number(process.env.OLLAMA_NUM_CTX) || OLLAMA_DEFAULT_NUM_CTX),
+        num_ctx: options.numCtx ?? resolveOllamaNumCtx(),
         temperature: options.temperature ?? 0.3,
+        ...(options.maxTokens ? { num_predict: options.maxTokens } : {}),
       },
     };
     const res = await this._fetch('/api/chat', 'POST', body, options.timeoutMs ?? TIMEOUT_MS, options.signal);
     yield* readTextChunks(res.body);
+  }
+
+  /**
+   * Load the model into memory with the same `num_ctx` real calls use, so the first
+   * question does not pay the cold load. Concurrent calls share one in-flight request.
+   */
+  warmUp() {
+    if (this._warmUpPromise) return this._warmUpPromise;
+    this._warmUpPromise = (async () => {
+      try {
+        if (!await this._hasModel(this._model)) return false;
+        await this._fetch('/api/chat', 'POST', {
+          model: this._model,
+          messages: [],
+          keep_alive: this._keepAlive,
+          options: { num_ctx: resolveOllamaNumCtx() },
+        }, 60_000);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        setTimeout(() => { this._warmUpPromise = null; }, 30_000);
+      }
+    })();
+    return this._warmUpPromise;
   }
 
   async caption(imageBase64, _mimeType) {
@@ -206,8 +251,7 @@ export default class OllamaProvider {
 
     console.log('[Ollama] Not running — starting automatically...');
     try {
-      const env = { ...process.env };
-      if (!env.OLLAMA_NUM_PARALLEL) env.OLLAMA_NUM_PARALLEL = '4';
+      const env = ollamaServeEnv();
       const child = spawn(bin, ['serve'], {
         detached: true,
         stdio: 'ignore',

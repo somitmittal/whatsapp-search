@@ -218,7 +218,8 @@ export function deleteMemory(db, id) {
 export function memoryPromptBlock(db, now = new Date(), opts = {}) {
   if (!isMemoryEnabled(db)) return '';
   const query = typeof opts === 'string' ? opts : String(opts?.query || '');
-  const items = selectRelevantMemories(readList(db), query);
+  const budget = Number(opts?.charBudget) > 0 ? Number(opts.charBudget) : MEMORY_PROMPT_CHAR_BUDGET;
+  const items = selectRelevantMemories(readList(db), query, { budget });
   if (!items.length) return '';
   const lines = items.map((m) => `- ${m.text}`);
   return [

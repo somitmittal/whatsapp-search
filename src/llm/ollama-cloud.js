@@ -30,6 +30,9 @@ function parseKeys(raw) {
   return String(raw).split(/[\n,]+/).map(k => k.trim()).filter(Boolean);
 }
 
+/** `num_ctx` every Ollama Cloud call sends unless a caller overrides it. */
+export const OLLAMA_CLOUD_DEFAULT_NUM_CTX = 16384;
+
 /**
  * Ollama Cloud — hosted models at ollama.com (API key required).
  * Same HTTP API shape as local Ollama (/api/chat).
@@ -80,7 +83,7 @@ export default class OllamaCloudProvider {
       messages,
       stream: false,
       options: {
-        num_ctx: options.numCtx ?? 16384,
+        num_ctx: options.numCtx ?? OLLAMA_CLOUD_DEFAULT_NUM_CTX,
         temperature: options.temperature ?? 0.3,
       },
     };
@@ -96,7 +99,7 @@ export default class OllamaCloudProvider {
       messages,
       stream: true,
       options: {
-        num_ctx: options.numCtx ?? 16384,
+        num_ctx: options.numCtx ?? OLLAMA_CLOUD_DEFAULT_NUM_CTX,
         temperature: options.temperature ?? 0.3,
       },
     };

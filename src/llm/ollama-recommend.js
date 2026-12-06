@@ -69,7 +69,24 @@ function macAvailableRamFromVmStat(pageSizeOut, vm) {
   return roundGb((availablePages * pageSize) / (1024 ** 3));
 }
 
+/**
+ * macOS's own estimate of reclaimable memory (`memory_pressure` "free percentage"). Free
+ * pages alone are near zero on a healthy Mac because the kernel keeps RAM busy with
+ * caches it drops on demand; reading only those starved Ask AI of context.
+ */
+export function macAvailableRamFromPressure(out, totalGb = os.totalmem() / (1024 ** 3)) {
+  const pct = String(out || '').match(/memory free percentage:\s*(\d+)%/i)?.[1];
+  if (pct == null) return null;
+  return roundGb((totalGb * parseInt(pct, 10)) / 100);
+}
+
 export function getMacAvailableRamGb() {
+  try {
+    const fromPressure = macAvailableRamFromPressure(
+      execFileSync('memory_pressure', { encoding: 'utf8', timeout: 2500 }),
+    );
+    if (fromPressure != null) return fromPressure;
+  } catch { /* fall back to vm_stat */ }
   try {
     const pageSize = execFileSync('sysctl', ['-n', 'hw.pagesize'], { encoding: 'utf8', timeout: 3000 });
     const vm = execFileSync('vm_stat', { encoding: 'utf8', timeout: 3000 });
@@ -80,6 +97,11 @@ export function getMacAvailableRamGb() {
 }
 
 async function getMacAvailableRamGbAsync() {
+  try {
+    const { stdout } = await execFileAsync('memory_pressure', { encoding: 'utf8', timeout: 2500 });
+    const fromPressure = macAvailableRamFromPressure(stdout);
+    if (fromPressure != null) return fromPressure;
+  } catch { /* fall back to vm_stat */ }
   try {
     const [{ stdout: pageSize }, { stdout: vm }] = await Promise.all([
       execFileAsync('sysctl', ['-n', 'hw.pagesize'], { encoding: 'utf8', timeout: 3000 }),
@@ -173,12 +195,28 @@ export function computeModelBudgetGb(availableRamGb, pressure = 'normal') {
   return budget;
 }
 
-/** Lower context window on tight budgets — KV cache scales with num_ctx. */
+/**
+ * Context window for the RAM budget. KV cache for the GQA models we ship is small
+ * (qwen2.5:3b ≈ 0.3 GB at 8k, q8 cache), while a window below the Ask AI prompt
+ * (~3-4k tokens with retrieved messages) silently truncates the evidence.
+ */
 export function numCtxForBudget(budgetGb) {
-  if (budgetGb >= 10) return 4096;
-  if (budgetGb >= 6) return 3072;
-  if (budgetGb >= 4) return 2048;
-  return 1536;
+  if (budgetGb >= 3) return 8192;
+  if (budgetGb >= 1.5) return 4096;
+  return 2048;
+}
+
+/** Budget for models outside `MODEL_TIERS`, from the parameter count in the tag (e.g. `qwen2.5:3b`). */
+export function estimatedMinBudgetGb(modelName) {
+  const known = tierForModel(modelName);
+  if (known) return known.minBudgetGb;
+  const b = Number(String(modelName || '').match(/(?:^|[:\-_])(\d+(?:\.\d+)?)b\b/i)?.[1]);
+  if (!Number.isFinite(b) || b <= 0) return null;
+  if (b <= 1.5) return 0;
+  if (b <= 4) return 3.5;
+  if (b <= 5) return 6.5;
+  if (b <= 9) return 10;
+  return 16;
 }
 
 /**
@@ -263,8 +301,8 @@ export function resolveSafeOllamaModel(requestedModel) {
   const budgetGb = computeModelBudgetGb(availableRamGb, pressure);
   const safeTier = pickModelTierForBudget(budgetGb);
 
-  const reqTier = requestedModel ? tierForModel(requestedModel) : null;
-  const fits = reqTier && budgetGb >= reqTier.minBudgetGb;
+  const reqMinBudget = requestedModel ? estimatedMinBudgetGb(requestedModel) : null;
+  const fits = reqMinBudget != null && budgetGb >= reqMinBudget;
   const numCtx = numCtxForBudget(budgetGb);
 
   let model;

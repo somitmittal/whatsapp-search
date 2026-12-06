@@ -8,6 +8,7 @@
  *   C cloud/large → roomier context, more tool steps, wider neighbors
  */
 import { resolveQualityTier } from './quality-tier.js';
+import { contextWindowFor, LONG_CONTEXT_MIN_TOKENS } from './context-window.js';
 
 function envNum(name, fallback) {
   const n = Number(process.env[name]);
@@ -56,7 +57,34 @@ export const GPT_LIMITS = Object.freeze({
     scopedWindowRadius: envNum('GPT_TIER_C_SCOPED_WINDOW_RADIUS', 16),
     answerTokens: envNum('GPT_TIER_C_ANSWER_TOKENS', 2000),
   }),
+
+  /** Tier C on a long-context hosted model (window ≥ LONG_CONTEXT_MIN_TOKENS). */
+  tierCLong: Object.freeze({
+    maxSteps: envNum('GPT_TIER_C_MAX_STEPS', 6),
+    contextTokens: envNum('GPT_LONG_CONTEXT_TOKENS', 16000),
+    historyTokens: envNum('GPT_LONG_HISTORY_TOKENS', 6000),
+    neighborRadius: envNum('GPT_TIER_C_NEIGHBOR_RADIUS', 4),
+    scopedWindowRadius: envNum('GPT_LONG_SCOPED_WINDOW_RADIUS', 24),
+    answerTokens: envNum('GPT_LONG_ANSWER_TOKENS', 3000),
+  }),
+
+  /**
+   * Local Ollama models, any size. Sized for time-to-first-token, not the window:
+   * prefill runs at a few hundred tokens/s on laptop GPUs, so every 1k context tokens is
+   * roughly +2.5s before the first word.
+   */
+  local: Object.freeze({
+    contextTokens: envNum('GPT_LOCAL_CONTEXT_TOKENS', 2000),
+    historyTokens: envNum('GPT_LOCAL_HISTORY_TOKENS', 800),
+    answerTokens: envNum('GPT_LOCAL_ANSWER_TOKENS', 1000),
+  }),
 });
+
+/**
+ * Upper bounds for `buildSystemPrompt` output: worst-case per-question notes (≈1.15k
+ * compact / ≈2.1k full) plus the saved-memory cap (≈300 / ≈1000 tokens).
+ */
+export const SYSTEM_PROMPT_TOKENS = Object.freeze({ compact: 1500, full: 3200 });
 
 /** ~4 chars per token (OpenAI rule of thumb); good enough for budget packing. */
 export function estimateTokens(text) {
@@ -64,42 +92,40 @@ export function estimateTokens(text) {
 }
 
 /**
- * Provider-aware context/history token budgets.
- * Prevents local Ollama models (often configured with num_ctx 2048-4096) from
- * overflowing their context window and evicting system/scope instructions.
- * Tier C (cloud/large) gets roomier defaults.
+ * Provider-aware token budgets, all scaled from the model's real window (`contextWindowFor`)
+ * so system prompt + context + history + answer always fit — Ollama silently drops the
+ * head of an oversized prompt, and hosted APIs reject it.
+ *
+ * Caps on top of the window fractions:
+ *   local Ollama        → latency caps (prefill speed dominates time-to-first-token)
+ *   cloud, ≥64k window  → long-context caps
+ *   cloud / Tier C      → tierC caps
+ * `numCtx` is the window the agent loop fits tool results into.
  */
-export function budgetsForProvider(provider, db = null) {
+export function budgetsForProvider(provider, _db = null) {
   const tier = resolveQualityTier(provider);
   const isTierC = tier.letter === 'C';
-
-  if (provider?.name !== 'ollama') {
-    return {
-      contextTokens: isTierC ? GPT_LIMITS.tierC.contextTokens : GPT_LIMITS.contextTokens,
-      historyTokens: isTierC ? GPT_LIMITS.tierC.historyTokens : GPT_LIMITS.historyTokens,
-      compactPrompt: false,
-      maxSteps: isTierC ? GPT_LIMITS.tierC.maxSteps : GPT_LIMITS.maxSteps,
-      neighborRadius: isTierC ? GPT_LIMITS.tierC.neighborRadius : GPT_LIMITS.neighborRadius,
-      scopedWindowRadius: isTierC ? GPT_LIMITS.tierC.scopedWindowRadius : GPT_LIMITS.scopedWindowRadius,
-      answerTokens: isTierC ? GPT_LIMITS.tierC.answerTokens : GPT_LIMITS.answerTokens,
-      qualityTier: tier,
-    };
-  }
-
-  const rawCtx = Number(db?.getSetting?.('ollama_num_ctx')) || 2048;
-  const numCtx = Math.max(1536, rawCtx);
-  const baseContext = isTierC ? GPT_LIMITS.tierC.contextTokens : GPT_LIMITS.contextTokens;
-  const baseHistory = isTierC ? GPT_LIMITS.tierC.historyTokens : GPT_LIMITS.historyTokens;
-  const contextTokens = Math.min(baseContext, Math.max(900, Math.floor(numCtx * (isTierC ? 0.55 : 0.45))));
-  const historyTokens = Math.min(baseHistory, Math.max(450, Math.floor(numCtx * (isTierC ? 0.25 : 0.2))));
+  const isLocal = provider?.name === 'ollama';
+  const { tokens: window } = contextWindowFor(provider);
+  const base = isLocal || !isTierC
+    ? GPT_LIMITS.local
+    : (window >= LONG_CONTEXT_MIN_TOKENS ? GPT_LIMITS.tierCLong : GPT_LIMITS.tierC);
+  const steps = isTierC ? (base.maxSteps || GPT_LIMITS.tierC.maxSteps) : GPT_LIMITS.maxSteps;
+  // Small models follow short prompts better; small windows cannot afford the long one.
+  const compactPrompt = !isTierC || window <= 8192;
+  // Split what is left after the system prompt: 50% evidence, 20% history, 25% answer.
+  const avail = Math.max(400, window - (compactPrompt ? SYSTEM_PROMPT_TOKENS.compact : SYSTEM_PROMPT_TOKENS.full));
   return {
-    contextTokens,
-    historyTokens,
-    compactPrompt: !isTierC && numCtx <= 4096,
-    maxSteps: isTierC ? GPT_LIMITS.tierC.maxSteps : GPT_LIMITS.maxSteps,
-    neighborRadius: isTierC ? GPT_LIMITS.tierC.neighborRadius : GPT_LIMITS.neighborRadius,
-    scopedWindowRadius: isTierC ? GPT_LIMITS.tierC.scopedWindowRadius : GPT_LIMITS.scopedWindowRadius,
-    answerTokens: isTierC ? GPT_LIMITS.tierC.answerTokens : GPT_LIMITS.answerTokens,
+    contextTokens: Math.min(base.contextTokens, Math.floor(avail * 0.5)),
+    historyTokens: Math.min(base.historyTokens, Math.floor(avail * 0.2)),
+    answerTokens: Math.min(base.answerTokens, Math.floor(avail * 0.25)),
+    compactPrompt,
+    maxSteps: steps,
+    neighborRadius: isTierC ? (base.neighborRadius || GPT_LIMITS.tierC.neighborRadius) : GPT_LIMITS.neighborRadius,
+    scopedWindowRadius: isTierC
+      ? (base.scopedWindowRadius || GPT_LIMITS.tierC.scopedWindowRadius)
+      : GPT_LIMITS.scopedWindowRadius,
+    numCtx: window,
     qualityTier: tier,
   };
 }

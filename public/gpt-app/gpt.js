@@ -3456,6 +3456,7 @@ async function boot() {
   void syncWaState();
   setInterval(() => { void syncWaState(); }, 15000);
   connectSyncSocket();
+  void fetch('/api/gpt/warm', { method: 'POST', headers: authHeaders() }).catch(() => {});
   const params = new URLSearchParams(location.search);
   // Electron: paint roster from IndexedDB immediately, then revalidate over HTTP.
   if (isDesktopApp()) {

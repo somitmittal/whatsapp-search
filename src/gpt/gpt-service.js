@@ -31,6 +31,8 @@ import { parseSkillInvocation, skillCommand } from '../skills/parse-invocation.j
 import { naturalExpenseSkillCommand } from '../skills/expense-inputs.js';
 import { SYSTEM_SKILLS } from '../skills/system-skills.js';
 
+const LOCAL_COMPACTION_IDLE_MS = 20_000;
+
 function titleFrom(text) {
   const t = String(text || '').trim().replace(/\s+/g, ' ');
   return t.length <= 72 ? t : `${t.slice(0, 69)}…`;
@@ -124,6 +126,7 @@ export default class GptService {
       webSearchService,
     });
     this._compacting = new Set();
+    this._activeTurns = 0;
   }
 
   listConversations(limit = 50) {
@@ -233,7 +236,16 @@ export default class GptService {
     }));
   }
 
-  async handleTurn({
+  async handleTurn(args) {
+    this._activeTurns += 1;
+    try {
+      return await this._handleTurn(args);
+    } finally {
+      this._activeTurns -= 1;
+    }
+  }
+
+  async _handleTurn({
     conversationId = null, createConversationIfMissing = false, message, scopeChatJid = null, mentions = [], businessContext = false, model = undefined,
     emit = null, signal = null,
   }) {
@@ -517,6 +529,7 @@ export default class GptService {
         contextTokens: budgets.contextTokens,
         maxSteps: budgets.maxSteps,
         answerTokens: budgets.answerTokens,
+        numCtx: budgets.numCtx,
         qualityTier,
         isFollowUpTransform,
         webSearchPrefetched: wantsWeb,
@@ -749,7 +762,7 @@ export default class GptService {
     status('Gathering context…');
     try {
       const expenseHistory = expenseHistoryBlocks(historyPrior, { chatJids: scopeJids });
-      const [pre] = await Promise.all([this.context.prefetch({ query, scopeJids })]);
+      const [pre] = await Promise.all([this.context.prefetch({ query, scopeJids, provider })]);
       const contextText = [
         skillPromptBlock(skill),
         turnPins.length
@@ -768,14 +781,15 @@ export default class GptService {
       emit?.({ type: 'tool', text: `Running skill ${skillPath}` });
       status('Thinking…');
 
-      const { messages: history } = buildHistory(historyPrior, memory);
+      const skillBudgets = budgetsForProvider(provider, this.db);
+      const { messages: history } = buildHistory(historyPrior, memory, skillBudgets.historyTokens);
       const defaultChat = turnPins[0] || null;
       const mentionHint = resolvedMentions.length
         ? `\n\n(@mentioned this turn: ${resolvedMentions.map((p) => p.chatName || p.chatJid).join(', ')}.)`
         : '';
       const result = await runAgent({
         provider,
-        system: buildSystemPrompt({ db: this.db, businessContext: false }),
+        system: buildSystemPrompt({ db: this.db, businessContext: false, compact: skillBudgets.compactPrompt }),
         history,
         contextText,
         query: `${query}${mentionHint}`,
@@ -788,6 +802,9 @@ export default class GptService {
           conversationId: conversation.id,
           resolveProvider: resolveExpenseProvider,
           prefetched: pre.messages,
+          contextTokens: skillBudgets.contextTokens,
+          answerTokens: skillBudgets.answerTokens,
+          numCtx: skillBudgets.numCtx,
         },
         emit,
         signal,
@@ -930,12 +947,26 @@ export default class GptService {
     });
   }
 
-  /** Folds turns that no longer fit the history budget into the rolling memory, off the hot path. */
+  /**
+   * Folds turns that no longer fit the history budget into the rolling memory, off the hot path.
+   * On a local model it waits for a quiet moment: the fold shares the GPU with the next question.
+   */
   _scheduleCompaction(conversationId, provider) {
     if (this._compacting.has(conversationId)) return;
     const tenant = getCurrentTenantId();
     this._compacting.add(conversationId);
-    setImmediate(() => runWithTenant(tenant, async () => {
+    const isLocal = provider?.name === 'ollama';
+    const whenIdle = (fn) => {
+      if (!isLocal) {
+        setImmediate(fn);
+        return;
+      }
+      const wait = () => {
+        setTimeout(() => (this._activeTurns > 0 ? wait() : fn()), LOCAL_COMPACTION_IDLE_MS).unref?.();
+      };
+      wait();
+    };
+    whenIdle(() => runWithTenant(tenant, async () => {
       try {
         const memory = this.db.getConversationMemory(conversationId);
         const prior = this.db.listSearchMessages(conversationId);

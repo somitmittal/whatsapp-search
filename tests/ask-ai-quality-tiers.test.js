@@ -18,7 +18,7 @@ import { buildSystemPrompt } from '../src/gpt/context.js';
 describe('Ask AI quality tiers', () => {
   test('local small → Tier B; cloud/large → Tier C', () => {
     expect(resolveQualityTier({ name: 'ollama', model: 'llama3.2:3b' }).letter).toBe('B');
-    expect(resolveQualityTier({ name: 'ollama', model: 'llama3.2:3b' }).useLlmDecompose).toBe('conditional');
+    expect(resolveQualityTier({ name: 'ollama', model: 'llama3.2:3b' }).useLlmDecompose).toBe('never');
     expect(resolveQualityTier({ name: 'ollama', model: 'llama3.2:3b' }).useLlmVerify).toBe(false);
 
     expect(resolveQualityTier({ name: 'groq', model: 'llama-3.3-70b' }).letter).toBe('C');
@@ -28,22 +28,24 @@ describe('Ask AI quality tiers', () => {
 
   test('Tier C budgets are roomier than local-small', () => {
     const local = budgetsForProvider({ name: 'ollama', model: '3b' }, { getSetting: () => '4096' });
-    const cloud = budgetsForProvider({ name: 'groq', model: '70b' });
+    const cloud = budgetsForProvider({ name: 'openai', model: 'gpt-5-mini' });
     expect(cloud.contextTokens).toBeGreaterThan(local.contextTokens);
     expect(cloud.maxSteps).toBeGreaterThan(local.maxSteps);
     expect(cloud.neighborRadius).toBeGreaterThanOrEqual(local.neighborRadius);
     expect(cloud.compactPrompt).toBe(false);
   });
 
-  test('shouldLlmDecompose is always for C and conditional for B', () => {
+  test('shouldLlmDecompose is always for C, conditional when asked, never for local-small', () => {
     const thin = heuristicDecompose('it');
     const solid = heuristicDecompose('find the pdf invoice for cement delivery yesterday');
     const tierB = resolveQualityTier({ name: 'ollama', model: '3b' });
     const tierC = resolveQualityTier({ name: 'openai', model: 'gpt-4o' });
+    const conditional = { ...tierB, useLlmDecompose: 'conditional' };
     expect(shouldLlmDecompose(tierC, solid, 'x')).toBe(true);
-    expect(shouldLlmDecompose(tierB, solid, 'find the pdf invoice for cement delivery yesterday')).toBe(false);
-    expect(shouldLlmDecompose(tierB, thin, 'it', { thinHits: false })).toBe(true);
-    expect(shouldLlmDecompose(tierB, solid, 'find cement', { thinHits: true })).toBe(true);
+    expect(shouldLlmDecompose(tierB, thin, 'it', { thinHits: true })).toBe(false);
+    expect(shouldLlmDecompose(conditional, solid, 'find the pdf invoice for cement delivery yesterday')).toBe(false);
+    expect(shouldLlmDecompose(conditional, thin, 'it', { thinHits: false })).toBe(true);
+    expect(shouldLlmDecompose(conditional, solid, 'find cement', { thinHits: true })).toBe(true);
   });
 });
 

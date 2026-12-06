@@ -465,16 +465,24 @@ Respond ONLY with a JSON object in this exact format (no markdown, no explanatio
   "expandScopeIfEmpty": <true if search should search outside current chat if 0 results found>
 }`;
 
+  // Abort the request on timeout: an orphaned generation keeps the local GPU busy and
+  // slows the answer that runs right after.
+  const controller = new AbortController();
+  let timer = null;
   const callPromise = provider.chat(
     [
       { role: 'system', content: 'You are a search intent decomposer. Output strict JSON only.' },
       { role: 'user', content: prompt },
     ],
-    { maxTokens: 250, temperature: 0.1 },
+    { maxTokens: 250, temperature: 0.1, signal: controller.signal },
   );
+  callPromise.catch(() => {});
 
   const timeoutPromise = new Promise((_, reject) => {
-    setTimeout(() => reject(new Error('Query decomposition timeout')), timeoutMs);
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('Query decomposition timeout'));
+    }, timeoutMs);
   });
 
   try {
@@ -509,5 +517,7 @@ Respond ONLY with a JSON object in this exact format (no markdown, no explanatio
     };
   } catch (err) {
     return heuristicDecompose(rawQuery, { directory });
+  } finally {
+    clearTimeout(timer);
   }
 }

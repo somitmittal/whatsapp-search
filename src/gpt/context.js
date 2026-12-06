@@ -17,6 +17,9 @@ import {
 import { resolveQualityTier } from './quality-tier.js';
 import { TOOL_SPECS } from './tools.js';
 
+/** Saved-memory cap in the compact prompt (~300 tokens) — small windows cannot spare 1k. */
+const COMPACT_MEMORY_CHARS = 1200;
+
 export function isFollowUpTransformQuery(query) {
   const q = String(query || '').trim();
   if (!q || q.length > 100) return false;
@@ -42,7 +45,9 @@ export function buildSystemPrompt({
 } = {}) {
   const smb = businessContext ? synthesisSystemAddon(getSmbProfileFromDb(db)) : '';
   const businessName = businessContext ? String(db.getSetting?.('smb_business_name') || '').trim() : '';
-  const memory = includeGlobalMemory ? memoryPromptBlock(db, now, { query: memoryQuery }) : '';
+  const memory = includeGlobalMemory
+    ? memoryPromptBlock(db, now, { query: memoryQuery, ...(compact ? { charBudget: COMPACT_MEMORY_CHARS } : {}) })
+    : '';
   const today = now.toLocaleDateString('en-CA');
   const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
   const tools = TOOL_SPECS.map((t) => `- ${t.name} ${t.args} — ${t.about}`).join('\n');
@@ -56,76 +61,78 @@ export function buildSystemPrompt({
   const wantsMedia = Boolean(intent?.modality || intent?.fileExt)
     || /\b(?:image|photo|screenshot|receipt|pdf|document|video|voice)\b/i.test(q);
 
+  // Static core first, per-turn parts last: Ollama reuses the KV cache for an unchanged
+  // prompt prefix, so anything query-dependent placed early forces a full re-prefill.
   if (compact) {
+    const turnNotes = [
+      ...(wantsDocs ? [
+        'For PDFs/menus/documents in context, CALL inspect_document on the message handle to read full text.',
+      ] : []),
+      ...(includeReconcileHint || businessContext ? [
+        'For expense reconciliation, CALL reconcile (never invent numbers).',
+      ] : []),
+      ...(wantsPayment ? [
+        'UPI OCR: "F284" / leading duplicate "2" on receipts often means ₹284 — state the true ₹ amount.',
+      ] : []),
+    ];
     return [
-      'You are WhatsApp GPT, an assistant over the user\'s WhatsApp archive.',
-      `Today is ${weekday} ${today}. Messages from the user have sender "You".`,
-      smb ? `${smb}${businessName ? ` Business: ${businessName}.` : ''}` : '',
-      memory,
+      'You are WhatsApp GPT, an assistant over the user\'s WhatsApp archive. Messages from the user have sender "You".',
       GROUNDING_PROMPT_RULES,
       [
         'Messages appear as "[m123] date · sender: text" under "## Chat name". Media includes OCR text/filenames.',
         'Cite supporting messages with [m123] right after each claim. Never invent [m...] handles.',
         'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
-        ...(wantsDocs ? [
-          'For PDFs/menus/documents in context, CALL inspect_document on the message handle to read full text.',
-        ] : []),
         'When scoped to a chat, stay strictly within that chat. Honor exact user format requests (e.g. "3 bullets", "table").',
-        ...(includeReconcileHint || businessContext ? [
-          'For expense reconciliation, CALL reconcile (never invent numbers).',
-        ] : []),
-        ...(wantsPayment ? [
-          'UPI OCR: "F284" / leading duplicate "2" on receipts often means ₹284 — state the true ₹ amount.',
-        ] : []),
         'TOOLS: only if context is insufficient, reply with ONLY CALL lines: CALL {"tool":"search","args":{"query":"...","chat":"..."}}',
         'If the user asks to search the web / google / look online (or says the answer is not in chat), CALL web_search before answering. Never pretend you searched.',
         tools,
         'STYLE: direct answer first, concise bullets/short paragraphs, **bold** key facts.',
       ].join('\n'),
+      `Today is ${weekday} ${today}.`,
+      smb ? `${smb}${businessName ? ` Business: ${businessName}.` : ''}` : '',
+      turnNotes.join('\n'),
+      memory,
     ].filter(Boolean).join('\n\n');
   }
+  const turnNotes = [
+    ...(wantsDocs ? [
+      'DOCUMENT INSPECTION & MENUS: When messages in context or search results contain PDFs, brochures, menus, rate cards, or documents (e.g. `[m123] ... .pdf`), use `inspect_document` (e.g. CALL {"tool":"inspect_document","args":{"message":"m123"}}) to read their full text, pricing tables, and service lists directly rather than telling the user to open the document manually.',
+    ] : []),
+    ...(wantsMedia ? [
+      'When the user asks to find or search for images, receipts, payment screenshots, bills, or documents, use `search` for keywords, filenames, amounts, names, or UPI details if not already in context.',
+      'MEDIA & CITATIONS: When an answer is supported by media, cite the media handle (e.g. [m123]) so the media card is shown.',
+    ] : []),
+    ...(wantsPayment ? [
+      'PAYMENT RECEIPTS & AMOUNTS: In Indian UPI payment screenshots (PhonePe, GPay, Paytm, BHIM, Bank transfers), OCR text sometimes misreads the rupee symbol `₹` as "F", "2", or "{" (for example "F284" or "2284" for ₹284). When you see "F<digits>" or a leading "2" that duplicates a smaller amount on a UPI receipt, recognize that the true amount is the actual amount without the OCR-misread rupee symbol (e.g. ₹284, not ₹2284). Always state the exact confirmed amount with ₹.',
+    ] : []),
+    ...(includeReconcileHint || businessContext ? [
+      'Expense comparisons in context are labelled with their site — use the matching site; do not mix sites.',
+      'For expense reconciliation or other sites, CALL reconcile.',
+      'When several chats are @mentioned this turn, CALL reconcile once with no chat arg so each mentioned site runs.',
+      'When only one site is needed, CALL reconcile with that chat name.',
+      'If the user named a day (e.g. 10th Oct, yesterday), pass it as date in reconcile args so the skill picks that day\'s sheet.',
+      'Do not invent reconciliation numbers — always CALL reconcile (or use a labelled comparison already in context for that same site).',
+    ] : []),
+  ];
   return [
-    'You are WhatsApp GPT: a sharp assistant over the user\'s own WhatsApp archive.',
-    `Today is ${weekday} ${today}. Messages from the user appear with sender "You".`,
-    smb ? `${smb}${businessName ? `\nBusiness name: ${businessName}.` : ''}` : '',
-    memory,
+    'You are WhatsApp GPT: a sharp assistant over the user\'s own WhatsApp archive. Messages from the user appear with sender "You".',
     GROUNDING_PROMPT_RULES,
     [
       'CONTEXT: WhatsApp messages are given as lines "[m123] date · sender: text" grouped under "## Chat name".',
       'Media messages (images, screenshots, UPI receipts, bills, PDFs) include offline OCR text, filenames, and tags such as [image] or [document].',
       'ARCHIVE & FILE ACCESS: You have complete, direct access to the user\'s WhatsApp archive, including all messages, media, photos, documents, and PDFs. When messages or media are present in context, use them directly. NEVER state that you cannot access files, browse attachments, or read PDFs.',
-      ...(wantsDocs ? [
-        'DOCUMENT INSPECTION & MENUS: When messages in context or search results contain PDFs, brochures, menus, rate cards, or documents (e.g. `[m123] ... .pdf`), use `inspect_document` (e.g. CALL {"tool":"inspect_document","args":{"message":"m123"}}) to read their full text, pricing tables, and service lists directly rather than telling the user to open the document manually.',
-      ] : []),
-      ...(wantsMedia ? [
-        'When the user asks to find or search for images, receipts, payment screenshots, bills, or documents, use `search` for keywords, filenames, amounts, names, or UPI details if not already in context.',
-        'MEDIA & CITATIONS: When an answer is supported by media, cite the media handle (e.g. [m123]) so the media card is shown.',
-      ] : []),
       'Cite the messages you rely on with their handle, e.g. [m123], right after the claim. Never invent handles.',
       'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
-      ...(wantsPayment ? [
-        'PAYMENT RECEIPTS & AMOUNTS: In Indian UPI payment screenshots (PhonePe, GPay, Paytm, BHIM, Bank transfers), OCR text sometimes misreads the rupee symbol `₹` as "F", "2", or "{" (for example "F284" or "2284" for ₹284). When you see "F<digits>" or a leading "2" that duplicates a smaller amount on a UPI receipt, recognize that the true amount is the actual amount without the OCR-misread rupee symbol (e.g. ₹284, not ₹2284). Always state the exact confirmed amount with ₹.',
-      ] : []),
       'CLEAN OUTPUT: Never output bare file extensions like "jpg" or "png" as standalone lines. Refer to media naturally (e.g. "the payment receipt [m123]").',
       'SITUATIONAL CONVERSATION GROUNDING: When an "# Active conversation in <Chat>" section is present, answer plans/meeting/time questions from that horizon — do not archive-keyword-search verbs like "heading" or "meeting".',
       'When scoped to a chat, stay strictly within that conversation and do not cite or bring in messages from unrelated contacts.',
       '@mentions on the current user message set which chats are in scope for this turn only.',
       'When no chat is @mentioned, the thread\'s home chat (see "Pinned chats") is the default.',
-      ...(includeReconcileHint || businessContext ? [
-        'Expense comparisons in context are labelled with their site — use the matching site; do not mix sites.',
-      ] : []),
       '',
       'TOOLS: if the context is not enough, reply with ONLY tool calls, one per line, nothing else:',
       'CALL {"tool":"search","args":{"query":"cement delivery","chat":"Site 2"}}',
       'You may issue several CALL lines at once; they run in parallel. Results come back and you continue.',
       'Prefer answering straight away when the context already answers the question.',
-      ...(includeReconcileHint || businessContext ? [
-        'For expense reconciliation or other sites, CALL reconcile.',
-        'When several chats are @mentioned this turn, CALL reconcile once with no chat arg so each mentioned site runs.',
-        'When only one site is needed, CALL reconcile with that chat name.',
-        'If the user named a day (e.g. 10th Oct, yesterday), pass it as date in reconcile args so the skill picks that day\'s sheet.',
-        'Do not invent reconciliation numbers — always CALL reconcile (or use a labelled comparison already in context for that same site).',
-      ] : []),
       'When you need public facts, documentation, current events, or world knowledge outside WhatsApp, CALL web_search with concise public keywords.',
       'If the user says "search web", "google", "look online", "from the internet", or "not in this chat", you MUST CALL web_search (or use a "# Web search" section already in context) before answering. Never write "After searching the web" unless tool results are present.',
       'PRIVACY GUARDRAIL: You are STRICTLY FORBIDDEN from passing private names, phone numbers, contact info, personal addresses, or private chat quotes to web_search.',
@@ -138,6 +145,10 @@ export function buildSystemPrompt({
       'If nothing relevant exists (and memory does not settle it), ask one short clarifying question (which chat / who / which date) instead of guessing.',
       'If several chats could match and memory does not disambiguate, ask which one — do not pick silently and do not invent a best guess.',
     ].join('\n'),
+    `Today is ${weekday} ${today}.`,
+    smb ? `${smb}${businessName ? `\nBusiness name: ${businessName}.` : ''}` : '',
+    turnNotes.join('\n'),
+    memory,
   ].filter(Boolean).join('\n\n');
 }
 

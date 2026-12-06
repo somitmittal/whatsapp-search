@@ -1,6 +1,5 @@
 import { describe, expect, test } from '@jest/globals';
-import { numCtxForBudget } from '../src/llm/ollama-recommend.js';
-import { OLLAMA_DEFAULT_KEEP_ALIVE_SEC } from '../src/llm/ollama.js';
+import { OLLAMA_DEFAULT_KEEP_ALIVE_SEC, ollamaServeEnv } from '../src/llm/ollama.js';
 import {
   isSmallLocalModel,
   localSummaryNumCtx,
@@ -30,12 +29,11 @@ describe('resolveOllamaIndexingModel', () => {
 });
 
 describe('localSummaryNumCtx', () => {
-  test('caps at the 4GB-tier context', () => {
+  test('matches the window every other Ollama call uses (no reload between them)', () => {
     const prev = process.env.OLLAMA_NUM_CTX;
-    process.env.OLLAMA_NUM_CTX = '4096';
+    process.env.OLLAMA_NUM_CTX = '8192';
     try {
-      expect(localSummaryNumCtx()).toBe(numCtxForBudget(4));
-      expect(localSummaryNumCtx()).toBe(2048);
+      expect(localSummaryNumCtx()).toBe(8192);
     } finally {
       if (prev === undefined) delete process.env.OLLAMA_NUM_CTX;
       else process.env.OLLAMA_NUM_CTX = prev;
@@ -55,7 +53,19 @@ describe('localSummaryNumCtx', () => {
 });
 
 describe('keep-alive constant', () => {
-  test('matches the existing OllamaProvider default', () => {
-    expect(OLLAMA_DEFAULT_KEEP_ALIVE_SEC).toBe(300);
+  test('keeps the model loaded for 30 minutes between questions', () => {
+    expect(OLLAMA_DEFAULT_KEEP_ALIVE_SEC).toBe(1800);
+  });
+});
+
+describe('ollamaServeEnv', () => {
+  test('enables flash attention and 2 slots unless the user set them', () => {
+    const env = ollamaServeEnv({});
+    expect(env).toMatchObject({ OLLAMA_NUM_PARALLEL: '2', OLLAMA_FLASH_ATTENTION: '1' });
+    expect(env.OLLAMA_KV_CACHE_TYPE).toBeUndefined();
+    expect(ollamaServeEnv({ OLLAMA_NUM_PARALLEL: '1', OLLAMA_KV_CACHE_TYPE: 'q8_0' })).toMatchObject({
+      OLLAMA_NUM_PARALLEL: '1',
+      OLLAMA_KV_CACHE_TYPE: 'q8_0',
+    });
   });
 });

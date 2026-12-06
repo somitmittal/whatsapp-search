@@ -116,6 +116,14 @@ describe('broad group context', () => {
   test('recognizes questions asking what a chat or group is about', () => {
     expect(isBroadQuery('what is this group about?')).toBe(true);
     expect(isBroadQuery('What are they talking about in this conversation?')).toBe(true);
+    expect(isBroadQuery('what is this group for?')).toBe(true);
+  });
+
+  test('fact lookups that happen to contain "for"/"about" still search', () => {
+    expect(isBroadQuery('what is the gate code for the andheri site?')).toBe(false);
+    expect(isBroadQuery('what is the price for manicure')).toBe(false);
+    expect(isBroadQuery("what's the plan for tomorrow?")).toBe(false);
+    expect(isBroadQuery('what did ravi say about the payment')).toBe(false);
   });
 
   test('uses the pinned group timeline and summaries instead of noisy generic search', async () => {

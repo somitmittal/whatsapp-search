@@ -205,7 +205,9 @@ export function detectTimeRange(query, now = new Date()) {
 export function isBroadQuery(query) {
   const q = String(query || '');
   return /\b(summar|recap|overview|what happened|what's new|whats new|catch me up|tl;?dr|highlights|update me)\w*/i.test(q)
-    || /\bwhat(?:'s|\s+is|\s+are|\s+does|\s+do)\b[^\n]{0,100}\b(?:about|for)\b/i.test(q)
+    // "about"/"for" must close the question: "what is this group for?" is an overview,
+    // "what is the gate code for the site?" is a fact lookup that needs search.
+    || /\bwhat(?:'s|\s+is|\s+are|\s+does|\s+do)\b[^\n]{0,100}\b(?:about|for)\s*[?.!]*\s*$/i.test(q)
     || /\b(?:describe|summari[sz]e)\b[^\n]{0,80}\b(?:chat|group|conversation)\b/i.test(q)
     || /\bwhat(?:'s|\s+is|\s+are)\b[^\n]{0,80}\b(?:chat|group|conversation)\b/i.test(q);
 }
