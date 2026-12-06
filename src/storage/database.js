@@ -4449,21 +4449,38 @@ export default class Database {
   }
 
   saveLidPnMapping(lid, pnJid) {
-    if (!lid || !pnJid) return false;
-    const l = String(lid).trim();
-    const p = String(pnJid).trim();
-    if (!l || !p || l === p) return false;
+    return this.saveLidPnMappings([[lid, pnJid]]) > 0;
+  }
+
+  /**
+   * Upsert many LID ↔ PN pairs in one transaction.
+   * @param {Iterable<[string, string]>} pairs
+   * @returns {number} pairs written
+   */
+  saveLidPnMappings(pairs) {
+    const rows = [];
+    for (const [lid, pnJid] of pairs || []) {
+      if (!lid || !pnJid) continue;
+      const l = String(lid).trim();
+      const p = String(pnJid).trim();
+      if (!l || !p || l === p) continue;
+      rows.push([l, p]);
+    }
+    if (!rows.length) return 0;
     const t = getCurrentTenantId();
     if (this._linkedJidsCache) this._linkedJidsCache.clear();
     try {
-      this._db.prepare(`
+      this._stmtSaveLidPn ??= this._db.prepare(`
         INSERT INTO lid_pn_mappings (tenant_id, lid, pn_jid, updated_at)
         VALUES (?, ?, ?, unixepoch())
         ON CONFLICT(tenant_id, lid) DO UPDATE SET pn_jid = excluded.pn_jid, updated_at = unixepoch()
-      `).run(t, l, p);
-      return true;
+      `);
+      this._db.transaction(() => {
+        for (const [l, p] of rows) this._stmtSaveLidPn.run(t, l, p);
+      })();
+      return rows.length;
     } catch (_) {
-      return false;
+      return 0;
     }
   }
 

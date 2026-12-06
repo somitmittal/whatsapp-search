@@ -89,6 +89,7 @@ import {
 import {
   buildChatTouchesFromMessageRows,
   invalidateChatListCache,
+  markChatListCacheDirty,
   patchChatListCache,
   readChatListCache,
   writeChatListCache,
@@ -1062,6 +1063,7 @@ export default class WebServer {
               console.warn('[WA] chat roster upsert:', e.message);
             }
           });
+          markChatListCacheDirty(st);
           // During the initial history sync, picture queries wait. After that, a new
           // chat still needs its photo.
           if (!waClient.isInitialHistorySync) {
@@ -1164,7 +1166,7 @@ export default class WebServer {
             const stNow = this._getTenantState(tid);
             // Keep in-memory roster warm: patch known chats; invalidate if a new chat appeared.
             const allKnown = patchChatListCache(stNow, baseTouches);
-            if (inserted > 0 && !allKnown) this._invalidateChatListCaches(tid);
+            if (inserted > 0 && !allKnown) markChatListCacheDirty(stNow);
             const waNow = stNow?.waClient;
             void (async () => {
               const chatTouches = await expandChatTouchesWithLinkedJids(waNow, baseTouches);

@@ -48,9 +48,12 @@ import {
   PHONE_HISTORY_INFLIGHT_MS,
   STALE_CHAT_MAX_AGE_SEC,
   resolveHistorySyncSocketFlags,
+  shouldHealPopulatedArchive,
   shouldRequestRecentDaysCatchUp,
   shouldSyncHistoryMessage,
+  sortHistoryMessagesNewestFirst,
 } from './history-sync-policy.js';
+import { startEventBufferPump } from './event-buffer-pump.js';
 import { isHistorySyncInFlight } from './ingestion-gate.js';
 import { isImportedChatJid, isWhatsAppLowPriorityFeed, shouldPreserveRawChatJid, sidebarTabForJid } from './jid-filters.js';
 import { sortDeferredMediaByChatActivity, takeNextDeferredMediaItem } from './media-download-priority.js';
@@ -295,6 +298,12 @@ export default class WaClient {
     this._historyDone   = false;
     /** Prevents stacking multiple RECENT soft-reconnect timers. */
     this._recentCatchUpScheduled = false;
+    /** `lid|pn` pairs already persisted by this process (history repeats them per message). */
+    this._persistedLidPn = new Set();
+    this._pendingLidPn = new Map();
+    this._lidPnFlushScheduled = false;
+    this._stopEventBufferPump = null;
+    this._syncTiming = null;
     /**
      * True only between `connection: 'open'` and the end of that connection's history sync.
      * Without it a client that is merely constructed, showing a QR nobody scans, or stuck in
@@ -1299,20 +1308,27 @@ export default class WaClient {
     if (this._destroyed) return;
     if (this._sock) return;
 
-    const priorCfg = loadCfg(this._configFile);
-    // If the local DB already has a populated archive (e.g. >= 50 messages) and it's not
-    // an explicit user resync, heal `initialHistorySyncDone: true` so restarts use fast
-    // RECENT catch-up instead of looping FULL history requests.
+    let priorCfg = loadCfg(this._configFile);
+    if (!this.hasSavedCreds && !priorCfg.initialHistorySyncDone && !priorCfg.initialHistorySyncInProgress) {
+      // Fresh pairing: the first sync owns the archive until `_finishSync` records it.
+      priorCfg = { ...priorCfg, initialHistorySyncInProgress: true };
+      saveCfg(this._configFile, priorCfg);
+    }
     let initialHistorySyncDone = Boolean(priorCfg.initialHistorySyncDone);
     const runTenantDb = (fn) => (this._tenantId ? runWithTenant(this._tenantId, fn) : fn());
-    if (
-      !initialHistorySyncDone
-      && !priorCfg.acceptHistoryOnce
-      && this._forceFullHistoryOnce !== true
-      && (this._db && typeof this._db.getTotalStats === 'function'
-        ? (runTenantDb(() => this._db.getTotalStats()?.totalMessages) || 0) >= 50
-        : false)
-    ) {
+    const healInputs = {
+      initialHistorySyncDone,
+      initialHistorySyncInProgress: Boolean(priorCfg.initialHistorySyncInProgress),
+      acceptHistoryOnce: Boolean(priorCfg.acceptHistoryOnce),
+      forceFullHistoryOnce: this._forceFullHistoryOnce === true,
+      hasSavedCreds: this.hasSavedCreds,
+    };
+    // Count rows only when every cheap precondition already allows healing.
+    const mightHeal = shouldHealPopulatedArchive({ ...healInputs, totalMessages: Infinity });
+    const totalMessages = mightHeal && typeof this._db?.getTotalStats === 'function'
+      ? (runTenantDb(() => this._db.getTotalStats()?.totalMessages) || 0)
+      : 0;
+    if (mightHeal && shouldHealPopulatedArchive({ ...healInputs, totalMessages })) {
       initialHistorySyncDone = true;
       saveCfg(this._configFile, { ...priorCfg, initialHistorySyncDone: true });
       console.log('[WA] Archive already populated — switching to steady RECENT sync');
@@ -1398,6 +1414,12 @@ export default class WaClient {
       browser: ['WhatsApp Search', 'Desktop', '1.0.0'],
     });
 
+    this._stopEventBufferPump?.();
+    const stopEventBufferPump = startEventBufferPump(this._sock.ev, {
+      onFlush: () => { if (this._syncTiming) this._syncTiming.flushes += 1; },
+    });
+    this._stopEventBufferPump = stopEventBufferPump;
+
     this._sock.ev.on('creds.update', saveCreds);
 
     // ── Connection state ──────────────────────────────────────────────────
@@ -1434,6 +1456,7 @@ export default class WaClient {
         const qrExpired = staleSessionClose && !this.hasSavedCreds && this._qrIndex > 0;
         const immediate = isImmediateReconnectCode(code) || qrExpired;
         console.log(`[WA] Closed — code=${code}, loggedOut=${loggedOut}${boomMsg ? ` — ${boomMsg}` : ''}`);
+        stopEventBufferPump();
         this._sock = null;
         // Whatever QR this socket showed died with it; serving it again just gives the
         // user a code their phone silently refuses.
@@ -1493,9 +1516,12 @@ export default class WaClient {
         console.log(`[WA] ✅ Connected as ${name}`);
         this._onReady?.({ name, phone: this._ownerJid?.split('@')[0] });
         this._setState('SYNCING', 'Loading chat history…');
+        this._syncTiming = { openAt: Date.now(), flushes: 0, firstHistoryAt: 0, firstRowsAt: 0 };
         if (this._acceptPhoneHistorySync && this.hasSavedCreds) {
           const cfg = loadCfg(this._configFile);
-          this._recordFullHistoryRequest(cfg);
+          this._recordFullHistoryRequest(
+            cfg.initialHistorySyncDone ? cfg : { ...cfg, initialHistorySyncInProgress: true },
+          );
         }
         // Titles first: publish a named chat list before messages stream in. Deliberately
         // not awaited — history ingestion must not wait on it.
@@ -1729,18 +1755,21 @@ export default class WaClient {
         this._syncByChat.set(jid, (this._syncByChat.get(jid) || 0) + 1);
       }
 
-      const rows = [];
+      const uniqueMsgs = [];
       const seenIds = new Set();
       for (const msg of historyMsgs) {
         if (!msg.message || !msg.key?.remoteJid) continue;
         const dedupe = `${msg.key.remoteJid}|${msg.key.id}`;
         if (seenIds.has(dedupe)) continue;
         seenIds.add(dedupe);
-        const row = this._msgToRow(msg);
-        if (!row) continue;
-        rows.push(row);
-        // History dump: persist download stubs only. Do not pull media until the user
-        // opens Retry / Load messages & media for that chat (avoids open→download storms).
+        uniqueMsgs.push(msg);
+      }
+      // Rows are built per chunk so the newest messages reach SQLite before the rest of a
+      // large event is converted. History dump: download stubs only, no media pulls.
+      const orderedMsgs = sortHistoryMessagesNewestFirst(uniqueMsgs);
+      if (this._syncTiming && !this._syncTiming.firstHistoryAt) {
+        this._syncTiming.firstHistoryAt = Date.now();
+        console.log(`[WA][timing] first history batch (${orderedMsgs.length} msgs)${this._timingSuffix()}`);
       }
 
       const finishOnDemand = () => {
@@ -1758,19 +1787,15 @@ export default class WaClient {
         this._notifySyncActivity();
       };
 
-      if (rows.length) {
-        // `waHistoryKeepDays` <= 0 (default) stores the entire archive the phone sends —
-        // this dump is the only bulk source of months-old messages. A positive value
-        // sheds rows older than N days instead (load-shedding for very large accounts).
-        const { keep: kept, skipped } = filterRowsByRetention(rows, { keepDays: config.waHistoryKeepDays });
-        if (kept.length) {
-          this._ingestHistoryRowsChunked(kept, { onComplete: finishOnDemand });
-          console.log(`[WA] History batch queued: ${kept.length} msgs`
-            + (skipped ? ` (skipped ${skipped} older than ${config.waHistoryKeepDays}d)` : ''));
-        } else {
-          finishOnDemand();
-          console.log(`[WA] History batch had ${rows.length} msgs, all outside the ${config.waHistoryKeepDays}d retention window`);
-        }
+      if (orderedMsgs.length) {
+        // `waHistoryKeepDays` > 0 sheds rows older than N days per chunk; 0 keeps the
+        // entire archive (this dump is the only bulk source of months-old messages).
+        this._ingestHistoryRowsChunked(orderedMsgs, {
+          onComplete: finishOnDemand,
+          toRow: (msg) => this._msgToRow(msg),
+          keepDays: config.waHistoryKeepDays,
+        });
+        console.log(`[WA] History batch queued: ${orderedMsgs.length} msgs (newest first)`);
       } else {
         finishOnDemand();
       }
@@ -2593,18 +2618,22 @@ export default class WaClient {
    * Insert history in small chunks so SQLite + WebSocket work does not block the Baileys socket
    * (blocking here was causing connectionLost / reconnect loops when many chats loaded at once).
    */
-  _ingestHistoryRowsChunked(rows, { onComplete = null } = {}) {
+  _ingestHistoryRowsChunked(items, { onComplete = null, toRow = null, keepDays = 0 } = {}) {
     const chunkSize = config.waHistoryChunkSize;
     let offset = 0;
     let completed = false;
+    let skippedOld = 0;
     const finishChunked = () => {
       if (completed) return;
       completed = true;
+      if (skippedOld) {
+        console.log(`[WA] History batch skipped ${skippedOld} msgs older than ${keepDays}d`);
+      }
       try { onComplete?.(); } catch (_) {}
     };
-    this._pendingHistoryRows += rows.length;
+    this._pendingHistoryRows += items.length;
     const drain = () => {
-      if (offset >= rows.length) {
+      if (offset >= items.length) {
         finishChunked();
         if (this._pendingHistoryRows === 0 && this._finishSyncRequested) {
           this._finishSyncRequested = false;
@@ -2612,12 +2641,29 @@ export default class WaClient {
         }
         return;
       }
-      const chunk = rows.slice(offset, offset + chunkSize);
-      offset += chunk.length;
+      const slice = items.slice(offset, offset + chunkSize);
+      offset += slice.length;
+      let chunk = [];
       try {
-        this._onMessages?.(chunk);
+        for (const item of slice) {
+          let row = item;
+          if (toRow) {
+            try { row = toRow(item); } catch (_) { row = null; }
+          }
+          if (row) chunk.push(row);
+        }
+        if (keepDays > 0) {
+          const { keep, skipped } = filterRowsByRetention(chunk, { keepDays });
+          chunk = keep;
+          skippedOld += skipped;
+        }
+        if (chunk.length) this._onMessages?.(chunk);
       } finally {
-        this._pendingHistoryRows = Math.max(0, this._pendingHistoryRows - chunk.length);
+        this._pendingHistoryRows = Math.max(0, this._pendingHistoryRows - slice.length);
+      }
+      if (chunk.length && this._syncTiming && !this._syncTiming.firstRowsAt) {
+        this._syncTiming.firstRowsAt = Date.now();
+        console.log(`[WA][timing] first ${chunk.length} history msgs stored${this._timingSuffix()}`);
       }
       this._totalMsgs += chunk.length;
       this._emitSyncProgress();
@@ -2629,7 +2675,7 @@ export default class WaClient {
         }
       }
       this._promoteUiWhileHistoryContinues();
-      if (offset < rows.length) setImmediate(drain);
+      if (offset < items.length) setImmediate(drain);
       else {
         finishChunked();
         if (this._pendingHistoryRows === 0 && this._finishSyncRequested) {
@@ -2639,6 +2685,37 @@ export default class WaClient {
       }
     };
     drain();
+  }
+
+  /** ` +Nms after connect (K early buffer releases)` for `[WA][timing]` logs; '' before open. */
+  _timingSuffix() {
+    const t = this._syncTiming;
+    if (!t?.openAt) return '';
+    return ` +${Date.now() - t.openAt}ms after connect (${t.flushes} early buffer releases)`;
+  }
+
+  /** Persist each LID ↔ PN pair once per process, batched into one transaction per tick. */
+  _queueLidPnWrite(lid, pn) {
+    const key = `${lid}|${pn}`;
+    if (this._persistedLidPn.has(key)) return;
+    this._persistedLidPn.add(key);
+    this._pendingLidPn.set(lid, pn);
+    if (this._lidPnFlushScheduled) return;
+    this._lidPnFlushScheduled = true;
+    setImmediate(() => this._flushLidPnWrites());
+  }
+
+  _flushLidPnWrites() {
+    this._lidPnFlushScheduled = false;
+    if (!this._pendingLidPn.size) return;
+    const pairs = [...this._pendingLidPn];
+    this._pendingLidPn.clear();
+    if (typeof this._db?.saveLidPnMappings !== 'function') return;
+    const write = () => this._db.saveLidPnMappings(pairs);
+    try {
+      if (this._tenantId) runWithTenant(this._tenantId, write);
+      else write();
+    } catch (_) { /* best-effort, same as the per-message write it replaces */ }
   }
 
   _emitSyncProgress({ done = false } = {}) {
@@ -2690,15 +2767,19 @@ export default class WaClient {
       // Only lock out future FULL requireFullSync once we actually saw sync traffic or messages.
       // Steady reconnects still accept RECENT (WA Web style).
       if (this._totalMsgs > 0 || (this._historyEventsSeen || 0) > 0) {
-        saveCfg(this._configFile, { ...cfg, initialHistorySyncDone: true });
+        const next = { ...cfg, initialHistorySyncDone: true };
+        delete next.initialHistorySyncInProgress;
+        saveCfg(this._configFile, next);
         console.log('[WA] Initial history sync recorded — later reconnects take RECENT, not FULL');
       } else {
         console.warn('[WA] Sync finished with no history — leaving flag clear so a later reconnect can retry');
       }
     }
+    this._stopEventBufferPump?.();
+    this._stopEventBufferPump = null;
     this._syncByChat.clear();
     this._emitSyncProgress({ done: true });
-    console.log(`[WA] Sync complete — ${this._totalMsgs} messages`);
+    console.log(`[WA] Sync complete — ${this._totalMsgs} messages${this._timingSuffix()}`);
     this._setState('READY', `${this._totalMsgs.toLocaleString()} messages ready`);
     this._sortDeferredMediaQueue();
     // Re-queue pending media stubs from SQLite for background CDN drain.
@@ -3568,11 +3649,11 @@ export default class WaClient {
             if (isLidUser(sNorm) && (isPnUser(aNorm) || aNorm.endsWith('@hosted'))) {
               this._lidToPn.set(sNorm, aNorm);
               this._pnToLid.set(aNorm, sNorm);
-              this._db?.saveLidPnMapping?.(sNorm, aNorm);
+              this._queueLidPnWrite(sNorm, aNorm);
             } else if ((isPnUser(sNorm) || sNorm.endsWith('@hosted')) && isLidUser(aNorm)) {
               this._pnToLid.set(sNorm, aNorm);
               this._lidToPn.set(aNorm, sNorm);
-              this._db?.saveLidPnMapping?.(aNorm, sNorm);
+              this._queueLidPnWrite(aNorm, sNorm);
             }
           }
         } catch (_) {}

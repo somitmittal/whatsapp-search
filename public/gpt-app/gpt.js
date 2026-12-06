@@ -463,14 +463,26 @@ function connectSyncSocket() {
       void syncWaState();
     } else if (msg.type === 'wa-unread') {
       applyUnreadUpdates(msg.data?.updates);
+    } else if (msg.type === 'sync-chats-preview') {
+      // Phone's chat list (names + last activity) arrives before the messages themselves.
+      const preview = Array.isArray(msg.data?.chats) ? msg.data.chats : [];
+      if (preview.length) {
+        const needFull = applyGptChatTouches(preview.map((c) => ({
+          chatJid: c.chatJid,
+          chatName: c.chatName,
+          lastMessageTs: c.lastMessageTs,
+        })));
+        if (needFull) scheduleLoadChats({ coalesceMs: rosterRefreshDelayMs(), throttle: true });
+        else renderChats();
+      }
     } else if (msg.type === 'new-messages') {
-      // Electron: patch sidebar from chatTouches (WA-style). Browser keeps full refetch.
-      if (isDesktopApp() && Array.isArray(msg.data?.chatTouches) && msg.data.chatTouches.length) {
+      // Patch the sidebar from chatTouches (WA-style); refetch only when a new chat appears.
+      if (Array.isArray(msg.data?.chatTouches) && msg.data.chatTouches.length) {
         const needFull = applyGptChatTouches(msg.data.chatTouches);
-        if (needFull) scheduleLoadChats({ coalesceMs: 600 });
+        if (needFull) scheduleLoadChats({ coalesceMs: rosterRefreshDelayMs(), throttle: true });
         else {
           renderChats();
-          void saveCachedRoster(state.chats);
+          if (isDesktopApp()) void saveCachedRoster(state.chats);
         }
       } else {
         scheduleLoadChats();
@@ -490,7 +502,10 @@ function connectSyncSocket() {
     } else if (msg.type === 'chat-names-refreshed') {
       // Names need a forced roster refresh (cache may still hold old titles).
       clearTimeout(_loadChatsTimer);
-      _loadChatsTimer = setTimeout(() => { void loadChats({ force: true }); }, isDesktopApp() ? 500 : 250);
+      _loadChatsTimer = setTimeout(() => {
+        _loadChatsTimer = null;
+        void loadChats({ force: true });
+      }, isDesktopApp() ? 500 : 250);
       if (state.activeChatJid && !state.activeChatJid.endsWith('@g.us')) {
         scheduleReloadActiveWaMessages({ coalesceMs: 150 });
       }
@@ -500,9 +515,23 @@ function connectSyncSocket() {
 }
 
 let _loadChatsTimer = null;
-function scheduleLoadChats({ coalesceMs = 250 } = {}) {
+/**
+ * `throttle: true` keeps an already-pending refresh instead of pushing it back, so a
+ * continuous history stream cannot starve the sidebar.
+ */
+function scheduleLoadChats({ coalesceMs = 250, throttle = false } = {}) {
+  if (throttle && _loadChatsTimer) return;
   clearTimeout(_loadChatsTimer);
-  _loadChatsTimer = setTimeout(() => { void loadChats(); }, coalesceMs);
+  _loadChatsTimer = setTimeout(() => {
+    _loadChatsTimer = null;
+    void loadChats();
+  }, coalesceMs);
+}
+
+/** First paint fast; while history streams, refetch the roster at the server's rebuild pace. */
+function rosterRefreshDelayMs() {
+  if (!Array.isArray(state.chats) || !state.chats.length) return 250;
+  return store._historySyncActive ? 2500 : 600;
 }
 
 let _waReloadTimer = null;

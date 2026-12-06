@@ -215,6 +215,50 @@ export function filterRowsByRetention(rows, {
   return { keep: kept, skipped };
 }
 
+/** Unix seconds from a raw Baileys message (`messageTimestamp` may be a number, string or Long). */
+export function historyMessageTimestampSec(msg) {
+  const raw = msg?.messageTimestamp;
+  if (raw == null) return 0;
+  const n = typeof raw === 'object' && typeof raw.toNumber === 'function' ? raw.toNumber() : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+}
+
+/**
+ * Newest first, so the first SQLite chunk of a large history event already holds the latest
+ * message of every active chat. Stable for equal timestamps. Returns a new array.
+ */
+export function sortHistoryMessagesNewestFirst(msgs) {
+  const list = Array.isArray(msgs) ? msgs : [];
+  return list
+    .map((msg, i) => ({ msg, i, ts: historyMessageTimestampSec(msg) }))
+    .sort((a, b) => (b.ts - a.ts) || (a.i - b.i))
+    .map((e) => e.msg);
+}
+
+/** Messages in the local DB above which an unflagged, linked device counts as already synced. */
+export const POPULATED_ARCHIVE_MIN_MESSAGES = 50;
+
+/**
+ * Self-heal a missing `initialHistorySyncDone` so restarts take RECENT instead of looping FULL.
+ * Never on a fresh pairing (no creds yet) or while a first sync is still in flight — local
+ * rows then come from imports or a half-finished dump, and healing would drop the archive.
+ */
+export function shouldHealPopulatedArchive({
+  initialHistorySyncDone = false,
+  initialHistorySyncInProgress = false,
+  acceptHistoryOnce = false,
+  forceFullHistoryOnce = false,
+  hasSavedCreds = false,
+  totalMessages = 0,
+  minMessages = POPULATED_ARCHIVE_MIN_MESSAGES,
+} = {}) {
+  if (initialHistorySyncDone || initialHistorySyncInProgress) return false;
+  if (acceptHistoryOnce || forceFullHistoryOnce) return false;
+  if (!hasSavedCreds) return false;
+  return (Number(totalMessages) || 0) >= minMessages;
+}
+
 /**
  * One phone-side history session is enough. Skip if we recently asked, or if
  * almost every chat already has a recent local message.

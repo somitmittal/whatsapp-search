@@ -6,6 +6,8 @@ import { chatListPreview } from '../whatsapp/message-receipt.js';
 
 const DEFAULT_TTL_IDLE_MS = 8_000;
 const DEFAULT_TTL_BUSY_MS = 2_000;
+/** While history streams, a dirty roster is rebuilt at most this often (getChatStats is O(messages)). */
+export const BUSY_DIRTY_REBUILD_MS = 2_500;
 
 /**
  * Build sidebar patch rows from raw inserted message rows (for incremental WS).
@@ -59,11 +61,21 @@ export function getChatListCacheBucket(tenantState) {
   return tenantState._chatListCache;
 }
 
-export function readChatListCache(tenantState, { busy = false, ttlIdleMs = DEFAULT_TTL_IDLE_MS, ttlBusyMs = DEFAULT_TTL_BUSY_MS } = {}) {
+export function readChatListCache(tenantState, {
+  busy = false,
+  ttlIdleMs = DEFAULT_TTL_IDLE_MS,
+  ttlBusyMs = DEFAULT_TTL_BUSY_MS,
+  busyDirtyRebuildMs = BUSY_DIRTY_REBUILD_MS,
+} = {}) {
   const bucket = getChatListCacheBucket(tenantState);
   if (!bucket.rows) return null;
+  const now = Date.now();
+  if (bucket.dirty) {
+    if (!busy || now - (bucket.builtAt || 0) >= busyDirtyRebuildMs) return null;
+    return bucket.rows;
+  }
   const ttl = busy ? ttlBusyMs : ttlIdleMs;
-  if (Date.now() - (bucket.at || 0) > ttl) return null;
+  if (now - (bucket.at || 0) > ttl) return null;
   return bucket.rows;
 }
 
@@ -71,6 +83,8 @@ export function writeChatListCache(tenantState, rows) {
   const bucket = getChatListCacheBucket(tenantState);
   bucket.rows = Array.isArray(rows) ? rows : [];
   bucket.at = Date.now();
+  bucket.builtAt = bucket.at;
+  bucket.dirty = false;
   bucket.rev = (bucket.rev || 0) + 1;
   return bucket.rows;
 }
@@ -80,6 +94,19 @@ export function invalidateChatListCache(tenantState) {
   const bucket = getChatListCacheBucket(tenantState);
   bucket.rows = null;
   bucket.at = 0;
+  bucket.dirty = false;
+}
+
+/**
+ * Roster changed in a way patches cannot express (new chat). Idle: rebuild on next read.
+ * Busy (history streaming): keep serving the cached list, rebuilding at most every
+ * `BUSY_DIRTY_REBUILD_MS` — see `readChatListCache`.
+ */
+export function markChatListCacheDirty(tenantState) {
+  if (!tenantState) return;
+  const bucket = getChatListCacheBucket(tenantState);
+  if (!bucket.rows) return;
+  bucket.dirty = true;
 }
 
 /**
