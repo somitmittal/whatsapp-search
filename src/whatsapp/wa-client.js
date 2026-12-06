@@ -1500,9 +1500,10 @@ export default class WaClient {
 
         // While accepting phone history, wait longer — marking “done” too early permanently
         // skips later batches and leaves chats empty (seen after re-link).
+        // Steady reconnects (RECENT) finish faster (12s) so catch-up doesn't stall.
         const fallbackMs = this._acceptPhoneHistorySync
           ? Math.max(config.waSyncDoneDelayMs, 90_000)
-          : Math.max(config.waSyncDoneDelayMs, 25_000);
+          : Math.min(config.waSyncDoneDelayMs, 12_000);
         this._armSyncDoneTimer(fallbackMs);
       }
     });
@@ -1550,19 +1551,20 @@ export default class WaClient {
       }
       if (rows.length) {
         this._enqueueBatch(rows);
-        if (type !== 'append') {
-          // Debounce rapid live message bursts (e.g. active group chat traffic) by 40ms to avoid single-row WAL lock thrash,
-          // while flushing immediately if queue builds up (>= 25 items).
-          if (this._pendingBatch.length >= 25) {
-            this._flushPendingBatch();
-          } else if (!this._liveFlushTimer) {
-            this._liveFlushTimer = setTimeout(() => {
-              this._liveFlushTimer = null;
-              this._flushPendingBatch();
-            }, 40);
-          }
-        } else if (rows.length <= 20) {
+        // Coalesce offline/catch-up bursts (append or pre-historyDone) into larger SQLite
+        // batches (up to 200 rows / 300ms) instead of flushing 1-6 msgs per WS frame.
+        const isBurst = type === 'append' || !this._historyDone;
+        const maxBatch = isBurst ? 200 : 25;
+        const debounceMs = isBurst ? 300 : 40;
+        if (this._pendingBatch.length >= maxBatch) {
+          clearTimeout(this._liveFlushTimer);
+          this._liveFlushTimer = null;
           this._flushPendingBatch();
+        } else if (!this._liveFlushTimer) {
+          this._liveFlushTimer = setTimeout(() => {
+            this._liveFlushTimer = null;
+            this._flushPendingBatch();
+          }, debounceMs);
         }
         this._promoteUiWhileHistoryContinues();
       }
@@ -1667,8 +1669,7 @@ export default class WaClient {
         this._emitSyncProgress();
       }
       try {
-        // Parallelize name hydrate — sequential awaits on large first syncs delayed every
-        // history batch before rows could reach SQLite (live upserts already fire-and-forget LID work).
+        // Fire-and-forget name hydrate so Signal-store LID lookups never delay SQLite inserts.
         const nameTasks = [];
         for (const c of (chats || [])) {
           const label = c.name;
@@ -1680,7 +1681,7 @@ export default class WaClient {
           if (!label) continue;
           nameTasks.push(this._applyLabelToLinkedJids(label, c.id, c.lidJid, c.pnJid, c.lid, c.phoneNumber));
         }
-        if (nameTasks.length) await Promise.all(nameTasks);
+        if (nameTasks.length) void Promise.all(nameTasks).catch(() => {});
       } catch (e) {
         console.warn('[WA] history name hydrate:', e.message);
       }
@@ -1760,8 +1761,11 @@ export default class WaClient {
         finishOnDemand();
       }
 
-      // Reset the "done" timer — no more batches for waSyncDoneDelayMs → mark ready
-      this._armSyncDoneTimer(config.waSyncDoneDelayMs);
+      // Reset the "done" timer — steady RECENT reconnects finish faster than FULL.
+      const doneDelayMs = this._acceptPhoneHistorySync
+        ? config.waSyncDoneDelayMs
+        : Math.min(config.waSyncDoneDelayMs, 12_000);
+      this._armSyncDoneTimer(doneDelayMs);
     });
 
     // Chat / contact name updates
