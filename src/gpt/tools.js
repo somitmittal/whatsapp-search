@@ -160,7 +160,9 @@ export function createToolbox({ db, embeddings, directory, runSkill = null, medi
       if (!messages.length) {
         return { text: `No messages found for "${query}"${chat ? ` in ${chat.chatName}` : ''}.` };
       }
-      const packed = packMessages(messages, budget, new Set());
+      const packed = packMessages(messages, budget, new Set(), {
+        expandMedia: (intent?.modality || intent?.fileExt) ? GPT_LIMITS.expandedMediaHits : 0,
+      });
       return { text: `${packed.text}${note}`, messages };
     },
 

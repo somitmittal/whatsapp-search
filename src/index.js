@@ -5,7 +5,7 @@ import { runWithTenant, getCurrentTenantId } from './storage/tenant-context.js';
 import { LEGACY_TENANT_ID } from './storage/tenant-constants.js';
 import Database from './storage/database.js';
 import SmartSearch from './search/smart-search.js';
-import MediaIndexService from './search/media-index-service.js';
+import MediaIndexService, { isUnsupportedProviderOutput } from './search/media-index-service.js';
 import EmbeddingIndexService from './search/embedding-index-service.js';
 import { terminateMiniLmEncoder } from './search/minilm-encoder.js';
 import DailySummaryService from './search/daily-summary-service.js';
@@ -210,6 +210,12 @@ async function main() {
     isWaLive,
     shouldDefer: isWaHistoryBusy,
   });
+  try {
+    const requeued = db.resetJunkMediaCaptions(isUnsupportedProviderOutput);
+    if (requeued) console.log(`[MediaIndex] Re-queued ${requeued} media item(s) that stored a model "no image" reply`);
+  } catch (err) {
+    console.warn('[MediaIndex] junk caption cleanup:', err.message);
+  }
 
   async function reloadMediaIndexProvider() {
     const storedMip = runWithTenant(defaultTenantId, () => (db.getSetting('media_index_provider') || '').trim());

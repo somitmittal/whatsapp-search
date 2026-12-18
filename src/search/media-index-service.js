@@ -6,6 +6,8 @@ import config from '../config.js';
 import { defaultPaddleOcr } from '../ocr/paddle-ocr.js';
 
 const require = createRequire(import.meta.url);
+/** Stored text per document (~10k tokens): enough for Ask AI to summarise a typical guide or invoice. */
+export const DOCUMENT_INDEX_CHARS = 40_000;
 /** Lazy-load pdf-parse (CommonJS) for PDF text extraction — searchable without vision LLM.
  * Caps parsing to the first `maxPages` (default 20) to prevent event-loop freezing on massive documents.
  */
@@ -30,12 +32,21 @@ function guessMimeForFile(mediaType, filePath) {
   return 'image/jpeg';
 }
 
-function isUnsupportedProviderOutput(text) {
+/** Replies a model gives when it never received or cannot read the image. */
+export const NO_IMAGE_REPLY_RE = /don'?t see an image|do not see an image|no image (?:provided|attached)|haven'?t provided (?:the|an|any) image|provide the (?:image )?url|upload the image|paste (?:the url|it here)|describe this image|assist you in describing|need more information about the image|i'?m (?:happy|glad) to help you with your (?:question|request)|as a text-based|(?:can ?not|can'?t|unable to) (?:see|view|access|process) (?:images|the image|image)/i;
+
+export function isUnsupportedProviderOutput(text) {
   const t = String(text || '').trim();
   if (!t) return true;
   if (t.startsWith('[') && /not supported|not available|use .* for media/i.test(t)) return true;
-  if (/don't see an image|do not see an image|no image (?:provided|attached)|provide the url|upload the image|paste the url|describe this image|assist you in describing/i.test(t)) return true;
-  return false;
+  return NO_IMAGE_REPLY_RE.test(t);
+}
+
+/** Caption only with models that can see images; providers without the probe are trusted. */
+async function canCaptionImages(provider) {
+  if (!provider || typeof provider.caption !== 'function') return false;
+  if (typeof provider.supportsVision !== 'function') return true;
+  return provider.supportsVision();
 }
 
 /**
@@ -209,6 +220,16 @@ export default class MediaIndexService {
     return indexed;
   }
 
+  /** Index one message right now (text extraction / OCR only — no LLM), e.g. a document a question names. */
+  async indexMessageNow(job) {
+    try {
+      return await this._indexOne(job, { fastOnly: true });
+    } catch (err) {
+      console.warn(`[MediaIndex:JIT] ${job?.messageId}:`, err.message);
+      return false;
+    }
+  }
+
   /** Fast-path OCR/doc extraction on most recent unindexed media across all chats for unscoped media queries. */
   async indexRecentMediaOnDemand({ limit = 20, sender = null, mediaType = null } = {}) {
     if (typeof this._db.getUnindexedMediaGlobal !== 'function') return 0;
@@ -274,7 +295,7 @@ export default class MediaIndexService {
     }
 
     const cap = String(mediaCaption || '').trim();
-    const combined = [cap, fn, body, ocrText].filter(Boolean).join('\n').trim().slice(0, 12000);
+    const combined = [cap, fn, body, ocrText].filter(Boolean).join('\n').trim().slice(0, DOCUMENT_INDEX_CHARS);
     this._db.updateMediaIndexResult?.(messageId, { text: combined || fn || cap || '', status: 'indexed' });
     return true;
   }
@@ -319,7 +340,7 @@ export default class MediaIndexService {
 
     if (cached) {
       ocrText = cached.ocrText || '';
-      aiText = cached.transcript || '';
+      aiText = isUnsupportedProviderOutput(cached.transcript) ? '' : String(cached.transcript).trim();
     } else {
       if (mediaType === 'image' || mediaType === 'sticker') {
         try {
@@ -342,7 +363,7 @@ export default class MediaIndexService {
             if (providerSupportsInlineVideoCaption(provider) && typeof provider.caption === 'function') {
               aiText = await provider.caption(b64, mime);
             }
-          } else if ((mediaType === 'image' || mediaType === 'sticker') && provider && typeof provider.caption === 'function') {
+          } else if ((mediaType === 'image' || mediaType === 'sticker') && await canCaptionImages(provider)) {
             aiText = await provider.caption(b64, mime);
           }
         } catch (e) {

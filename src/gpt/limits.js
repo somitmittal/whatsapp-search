@@ -26,6 +26,12 @@ export const GPT_LIMITS = Object.freeze({
   maxMessagesInContext: envNum('GPT_MAX_CONTEXT_MESSAGES', 50),
   /** SmartSearch MAX_SYNTH_MESSAGE_CHARS */
   messageChars: envNum('GPT_MESSAGE_CHARS', 420),
+  /** OCR/extracted text kept for the top media hits when the question is about media. */
+  mediaChars: envNum('GPT_MEDIA_CHARS', 1600),
+  /** How many media hits get `mediaChars` on a media question. */
+  expandedMediaHits: envNum('GPT_EXPANDED_MEDIA_HITS', 3),
+  /** Most document text put in context when a question names a document. */
+  documentTokens: envNum('GPT_DOCUMENT_TOKENS', 12000),
   /** SmartSearch synthesis maxTokens */
   answerTokens: envNum('GPT_ANSWER_TOKENS', 1500),
   /** SmartSearch MAX_SUMMARY_LINE_CHARS */
@@ -81,10 +87,10 @@ export const GPT_LIMITS = Object.freeze({
 });
 
 /**
- * Upper bounds for `buildSystemPrompt` output: worst-case per-question notes (≈1.15k
+ * Upper bounds for `buildSystemPrompt` output: worst-case per-question notes (≈1.25k
  * compact / ≈2.1k full) plus the saved-memory cap (≈300 / ≈1000 tokens).
  */
-export const SYSTEM_PROMPT_TOKENS = Object.freeze({ compact: 1500, full: 3200 });
+export const SYSTEM_PROMPT_TOKENS = Object.freeze({ compact: 1600, full: 3200 });
 
 /** ~4 chars per token (OpenAI rule of thumb); good enough for budget packing. */
 export function estimateTokens(text) {

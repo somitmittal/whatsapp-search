@@ -3108,6 +3108,40 @@ export default class Database {
     `).run(t, t, messageId);
   }
 
+  /**
+   * Re-queue media whose stored index contains a model's "I can't see an image" reply
+   * (text-only models used to be asked for captions) and drop that reply from the
+   * dedupe cache, so the next pass stores OCR text only. All tenants; idempotent.
+   * @param {(text: string) => boolean} isJunk
+   * @returns {number} messages re-queued
+   */
+  resetJunkMediaCaptions(isJunk) {
+    const rows = this._db.prepare(`
+      SELECT id, tenant_id AS tenantId, message_id AS messageId, media_ai_index AS text
+      FROM messages
+      WHERE media_ai_index IS NOT NULL AND media_ai_index != ''
+        AND media_type IN ('image', 'sticker', 'video')
+    `).all().filter((r) => isJunk(r.text));
+    const cached = this._db.prepare(`
+      SELECT sha256, transcript FROM media_content_cache WHERE transcript IS NOT NULL AND transcript != ''
+    `).all().filter((r) => isJunk(r.transcript));
+    if (!rows.length && !cached.length) return 0;
+    this._db.transaction(() => {
+      const resetMsg = this._db.prepare(`
+        UPDATE messages SET media_ai_index = NULL, media_index_status = 'pending', media_index_error = NULL
+        WHERE id = ?
+      `);
+      const dropEmbedding = this._db.prepare('DELETE FROM message_embeddings WHERE message_rowid = ?');
+      for (const r of rows) {
+        resetMsg.run(r.id);
+        dropEmbedding.run(r.id);
+      }
+      const clearTranscript = this._db.prepare('UPDATE media_content_cache SET transcript = NULL WHERE sha256 = ?');
+      for (const c of cached) clearTranscript.run(c.sha256);
+    })();
+    return rows.length;
+  }
+
   resetUnsupportedMediaIndexes() {
     const t = getCurrentTenantId();
     return this._db.prepare(`
@@ -3584,6 +3618,20 @@ export default class Database {
    * Structured media retrieval for queries asking for "latest pdf", "recent images", "documents I sent".
    * Queries indexed messages directly by mediaType, sender, file extension, keywords, and time order.
    */
+  /** Other people who post in a chat (and its linked LID/PN JIDs), most active first. */
+  getChatSenderNames(chatJid, limit = 50) {
+    if (!chatJid) return [];
+    const t = getCurrentTenantId();
+    const jids = this.getLinkedJids(chatJid);
+    const list = jids.length ? jids : [chatJid];
+    return this._db.prepare(`
+      SELECT sender FROM messages
+      WHERE tenant_id = ? AND chat_jid IN (${list.map(() => '?').join(',')})
+        AND sender IS NOT NULL AND sender != '' AND sender != 'You'
+      GROUP BY sender ORDER BY COUNT(*) DESC LIMIT ?
+    `).all(t, ...list, Math.max(1, Math.min(Number(limit) || 50, 200))).map((r) => r.sender);
+  }
+
   getRecentMediaMessages({ chatJid = null, mediaType = null, sender = null, fileExt = null, keywords = null, limit = 10 } = {}) {
     const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
     const t = getCurrentTenantId();

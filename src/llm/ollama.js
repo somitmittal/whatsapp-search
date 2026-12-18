@@ -179,6 +179,26 @@ export default class OllamaProvider {
     return this._warmUpPromise;
   }
 
+  /**
+   * Whether the model accepts images (`/api/show` capabilities). Text-only models given
+   * an image answer "I don't see an image…", which must never be stored as a caption.
+   * Unknown (old Ollama without capabilities) counts as no.
+   */
+  async supportsVision() {
+    if (this._visionPromise) return this._visionPromise;
+    this._visionPromise = (async () => {
+      try {
+        const res = await this._fetch('/api/show', 'POST', { model: this._model }, 5000);
+        const data = await res.json();
+        return Array.isArray(data?.capabilities) && data.capabilities.includes('vision');
+      } catch {
+        this._visionPromise = null;
+        return false;
+      }
+    })();
+    return this._visionPromise;
+  }
+
   async caption(imageBase64, _mimeType) {
     const body = {
       model: this._model,

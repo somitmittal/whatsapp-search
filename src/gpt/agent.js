@@ -377,6 +377,12 @@ export async function runAgent({
     finalAnswer = finalAnswer.replace(REF_RE, (full, id) => (sources.has(Number(id)) ? full : ''));
   }
   let citedIds = [...new Set(cited.filter((id) => sources.has(id)))];
+  // The document the question named is the answer's source even when the model forgets [m…].
+  const focusId = ctx?.focusMessageId;
+  if (focusId != null && sources.has(focusId) && !citedIds.includes(focusId)
+    && !isNegativeOrMeta && finalAnswer !== NO_GROUNDED_ANSWER) {
+    citedIds.unshift(focusId);
+  }
 
   // Speculative auto-cite only on strong evidence — never fall back to "first prefetch"
   // (wrong "View in chat" destroys trust faster than a missing citation).

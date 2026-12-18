@@ -62,10 +62,10 @@ function shortDate(ts) {
 }
 
 /** One compact line per message; `[m123]` is the citation handle the model echoes back. */
-export function formatMessageLine(m, { withChat = true } = {}) {
+export function formatMessageLine(m, { withChat = true, maxChars = GPT_LIMITS.messageChars } = {}) {
   const body = messageBody(m).replace(/\s+/g, ' ');
-  const clipped = body.length > GPT_LIMITS.messageChars
-    ? `${body.slice(0, GPT_LIMITS.messageChars - 1)}…`
+  const clipped = body.length > maxChars
+    ? `${body.slice(0, maxChars - 1)}…`
     : body;
   const chat = withChat && m.chatName ? ` · ${m.chatName}` : '';
   return `[m${m.id}] ${shortDate(m.timestamp)}${chat} · ${m.sender || 'Unknown'}: ${clipped}`;
@@ -75,17 +75,27 @@ export function formatMessageLine(m, { withChat = true } = {}) {
  * Packs messages into a token budget, grouped by chat and in time order,
  * so the model reads conversations rather than a bag of hits.
  */
-export function packMessages(messages, budgetTokens, seen = new Set()) {
+export function packMessages(messages, budgetTokens, seen = new Set(), { expandMedia = 0 } = {}) {
   const byChat = new Map();
+  const lineChars = new Map();
   let used = 0;
   let count = 0;
+  let expanded = 0;
   for (const m of messages) {
     if (!m || seen.has(m.id)) continue;
     if (count >= GPT_LIMITS.maxMessagesInContext) break;
-    const line = formatMessageLine(m, { withChat: false });
-    const cost = estimateTokens(line) + 1;
+    // Media questions need the OCR/extracted text itself, not its first line.
+    const expand = expanded < expandMedia && Boolean(m.mediaAiIndex);
+    let maxChars = expand ? GPT_LIMITS.mediaChars : GPT_LIMITS.messageChars;
+    let cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars })) + 1;
+    if (expand && used + cost > budgetTokens) {
+      maxChars = GPT_LIMITS.messageChars;
+      cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars })) + 1;
+    }
     if (used + cost > budgetTokens) break;
+    if (maxChars > GPT_LIMITS.messageChars) expanded += 1;
     seen.add(m.id);
+    lineChars.set(m, maxChars);
     used += cost;
     count += 1;
     const key = m.chatJid || '';
@@ -95,9 +105,9 @@ export function packMessages(messages, budgetTokens, seen = new Set()) {
   const blocks = [];
   for (const { name, rows } of byChat.values()) {
     rows.sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
-    blocks.push(`## ${name}\n${rows.map((r) => formatMessageLine(r, { withChat: false })).join('\n')}`);
+    blocks.push(`## ${name}\n${rows.map((r) => formatMessageLine(r, { withChat: false, maxChars: lineChars.get(r) })).join('\n')}`);
   }
-  return { text: blocks.join('\n\n'), tokens: used, count };
+  return { text: blocks.join('\n\n'), tokens: used, count, expanded };
 }
 
 function startOfLocalDay(date) {
@@ -210,6 +220,60 @@ export function isBroadQuery(query) {
     || /\bwhat(?:'s|\s+is|\s+are|\s+does|\s+do)\b[^\n]{0,100}\b(?:about|for)\s*[?.!]*\s*$/i.test(q)
     || /\b(?:describe|summari[sz]e)\b[^\n]{0,80}\b(?:chat|group|conversation)\b/i.test(q)
     || /\bwhat(?:'s|\s+is|\s+are)\b[^\n]{0,80}\b(?:chat|group|conversation)\b/i.test(q);
+}
+
+const SENDER_NAME_STOP = new Set(['you', 'the', 'and', 'bhai', 'bhaiya', 'didi', 'sir', 'madam', 'uncle', 'aunty', 'mummy', 'papa', 'mom', 'dad']);
+
+/**
+ * The chat member a question names ("what did divyam share…" → "Divyam Mittal"), matched on
+ * whole name tokens of 3+ letters. `senders` is most-active first, so ties go to the
+ * more active person. Null when nobody matches.
+ */
+export function senderNamedInQuery(senders, query) {
+  const words = new Set(String(query || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3));
+  if (!words.size) return null;
+  const matches = (senders || []).filter((s) => String(s || '')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .some((tok) => tok.length >= 3 && !SENDER_NAME_STOP.has(tok) && words.has(tok)));
+  return matches[0] || null;
+}
+
+const DOC_NAME_STOP = new Set([
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'jpg', 'jpeg', 'png',
+  'final', 'copy', 'new', 'the', 'and', 'for', 'file', 'scan', 'document', 'img', 'whatsapp',
+]);
+
+function nameTokens(s) {
+  return [...new Set(String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u)
+    .filter((t) => t.length >= 3 && !DOC_NAME_STOP.has(t) && !/^\d+$/.test(t) && !/^[0-9a-f]{12,}$/.test(t)))];
+}
+
+/**
+ * The document a question names by its filename ("summarise puffy pen business guide" →
+ * Puffy_Pen_Business_Guide.pdf): at least two filename words (or the only one) appear in
+ * the question and cover half the filename. Best coverage wins; newest wins ties.
+ * @param {object[]} docs newest first, with `text` / `mediaCaption` / `mediaPath`
+ */
+export function documentNamedInQuery(docs, query) {
+  const words = new Set(nameTokens(query));
+  if (!words.size) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const d of docs || []) {
+    const fileName = String(d?.mediaPath || '').split('/').pop();
+    const toks = nameTokens(`${d?.text || ''} ${d?.mediaCaption || ''} ${fileName}`);
+    if (!toks.length) continue;
+    const hit = toks.filter((t) => words.has(t)).length;
+    const coverage = hit / toks.length;
+    if (hit < Math.min(2, toks.length) || coverage < 0.5) continue;
+    const score = hit + coverage;
+    if (score > bestScore) {
+      best = d;
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
 /**
@@ -337,11 +401,28 @@ export async function hybridSearch({
     return [];
   });
 
-  const [allFtsResults, vec, structuredHits, chunkHits] = await Promise.all([
+  // 4d. "What did <person> share in the last image?" — that person's latest media, with no
+  // keyword filter (the question's words describe the ask, not the image text).
+  const namedSender = (modality || resolvedIntent?.fileExt) && chatJid && !outboundOnly
+    && typeof db.getChatSenderNames === 'function' && typeof query === 'string'
+    ? senderNamedInQuery(db.getChatSenderNames(chatJid), query)
+    : null;
+  const senderMediaPromise = Promise.resolve().then(() => (namedSender && typeof db.getRecentMediaMessages === 'function'
+    ? db.getRecentMediaMessages({
+      chatJid,
+      mediaType: modality || (resolvedIntent?.fileExt ? 'document' : null),
+      sender: namedSender,
+      fileExt: resolvedIntent?.fileExt || null,
+      limit: 5,
+    }) || []
+    : [])).catch(() => []);
+
+  const [allFtsResults, vec, structuredHits, chunkHits, senderMediaHits] = await Promise.all([
     Promise.all(ftsPromises),
     vecPromise,
     structuredMediaPromise,
     chunkSearchPromise,
+    senderMediaPromise,
   ]);
 
   // 5. Reciprocal Rank Fusion (RRF) with Intent Boosts
@@ -370,6 +451,12 @@ export async function hybridSearch({
       ? (10.0 / (i + 1))
       : (mediaKeywords.length ? (1.5 / (RRF_K + i + 1)) : (1.0 / (RRF_K + i + 1)));
     score.set(m.id, (score.get(m.id) || 0) + priority);
+  });
+
+  senderMediaHits.forEach((m, i) => {
+    rowsById.set(m.id, m);
+    const weight = resolvedIntent?.recency === 'latest' ? 20.0 / (i + 1) : 3.0 / (RRF_K + i + 1);
+    score.set(m.id, (score.get(m.id) || 0) + weight);
   });
 
   if (chunkHits.length > 0) {
@@ -488,15 +575,20 @@ export async function hybridSearch({
     }
   }
 
-  // Cap neighbor context to a focused budget (top 45 messages) while preserving all direct hits
+  // Cap neighbor context to a focused budget (top 45 messages) while preserving all direct hits.
+  // Keep rank order: callers pack this list until their token budget runs out, so a
+  // chronological sort here would drop the best (often newest) hits first. packMessages
+  // restores time order per chat for display.
   let finalMessages = out;
   if (out.length > 45) {
-    const directHits = out.filter((m) => directHitIds.has(m.id));
-    const neighbors = out.filter((m) => !directHitIds.has(m.id));
-    const remainingSlots = Math.max(10, 45 - directHits.length);
-    finalMessages = [...directHits, ...neighbors.slice(0, remainingSlots)].sort(
-      (a, b) => (a.timestamp || 0) - (b.timestamp || 0)
-    );
+    const directCount = out.filter((m) => directHitIds.has(m.id)).length;
+    let neighborSlots = Math.max(10, 45 - directCount);
+    finalMessages = out.filter((m) => {
+      if (directHitIds.has(m.id)) return true;
+      if (neighborSlots <= 0) return false;
+      neighborSlots -= 1;
+      return true;
+    });
   }
 
   return { hits: ranked, messages: finalMessages, chunks: chunkHits, intent: resolvedIntent };

@@ -1,9 +1,10 @@
 import { GROUNDING_PROMPT_RULES } from '../search/grounding.js';
 import { getSmbProfileFromDb, synthesisSystemAddon } from '../smb/profiles.js';
 import { memoryPromptBlock } from './user-memory.js';
-import { budgetsForProvider, GPT_LIMITS, estimateTokens } from './limits.js';
+import { budgetsForProvider, GPT_LIMITS, estimateTokens, SYSTEM_PROMPT_TOKENS } from './limits.js';
 import {
   detectTimeRange,
+  documentNamedInQuery,
   formatSummaryLine,
   hybridSearch,
   isBroadQuery,
@@ -79,7 +80,8 @@ export function buildSystemPrompt({
       'You are WhatsApp GPT, an assistant over the user\'s WhatsApp archive. Messages from the user have sender "You".',
       GROUNDING_PROMPT_RULES,
       [
-        'Messages appear as "[m123] date · sender: text" under "## Chat name". Media includes OCR text/filenames.',
+        'Messages appear as "[m123] date · sender: text" under "## Chat name".',
+        'Text after [image]/[document]/[sticker] is OCR read from that file — it IS the content: answer from it and never say you cannot view images or files. OCR may misread letters (e.g. "Ourwit" = "Outwit"); infer the intended words.',
         'Cite supporting messages with [m123] right after each claim. Never invent [m...] handles.',
         'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
         'When scoped to a chat, stay strictly within that chat. Honor exact user format requests (e.g. "3 bullets", "table").',
@@ -119,7 +121,7 @@ export function buildSystemPrompt({
     GROUNDING_PROMPT_RULES,
     [
       'CONTEXT: WhatsApp messages are given as lines "[m123] date · sender: text" grouped under "## Chat name".',
-      'Media messages (images, screenshots, UPI receipts, bills, PDFs) include offline OCR text, filenames, and tags such as [image] or [document].',
+      'Media messages (images, screenshots, UPI receipts, bills, PDFs) include offline OCR text, filenames, and tags such as [image] or [document]. OCR may misread letters (e.g. "Ourwit" = "Outwit"); infer the intended words.',
       'ARCHIVE & FILE ACCESS: You have complete, direct access to the user\'s WhatsApp archive, including all messages, media, photos, documents, and PDFs. When messages or media are present in context, use them directly. NEVER state that you cannot access files, browse attachments, or read PDFs.',
       'Cite the messages you rely on with their handle, e.g. [m123], right after the claim. Never invent handles.',
       'Write a natural, direct answer — never copy raw "[m123] date · sender: ..." log lines verbatim.',
@@ -479,6 +481,23 @@ export class ContextEngine {
     const all = [];
     let remaining = budget;
 
+    // "Summarise <document name>": the document's own text is the evidence. It gets the
+    // room left in the model's window, and chat context shrinks to ~30% of the budget.
+    const doc = skipSearch ? null : await this._namedDocument(query, scoped);
+    if (doc?.mediaAiIndex) {
+      const docTokens = documentTokenBudget(budgets, budget);
+      const fullText = String(doc.mediaAiIndex).replace(/\s+/g, ' ').trim();
+      const maxChars = docTokens * 4;
+      const shown = fullText.length > maxChars
+        ? `${fullText.slice(0, maxChars)} …[document continues; ${Math.round((maxChars / fullText.length) * 100)}% shown]`
+        : fullText;
+      const name = String(doc.text || '').trim() || String(doc.mediaPath || '').split('/').pop();
+      sections.push(`# Document the question names: ${name} [m${doc.id}] · ${doc.sender || 'Unknown'} · ${doc.chatName || this.directory.name(doc.chatJid) || ''}\n(Extracted text of the file)\n${shown}`);
+      seen.add(doc.id);
+      all.push(doc);
+      remaining = Math.floor(budget * 0.3);
+    }
+
     if (pinnedPrior.length && remaining > 0) {
       const priorBudget = Math.floor(budget * 0.45);
       const packedPrior = packMessages(pinnedPrior, priorBudget, seen);
@@ -490,11 +509,18 @@ export class ContextEngine {
     }
 
     const searchFirst = hits.length > 0 && !overview && !isSituationalRecent;
+    // Shared across sections: the first media hits packed get their full OCR text.
+    let expandMediaLeft = (resolvedIntent?.modality || resolvedIntent?.fileExt) ? GPT_LIMITS.expandedMediaHits : 0;
+    const packWithMedia = (rows, maxBudget) => {
+      const packed = packMessages(rows, maxBudget, seen, { expandMedia: expandMediaLeft });
+      expandMediaLeft -= packed.expanded || 0;
+      return packed;
+    };
 
     const packTimelineSection = (maxBudget, maxRows = timeline.length) => {
       if (!timeline.length || maxBudget <= 0) return;
       const slice = timeline.slice(0, maxRows);
-      const packed = packMessages(slice, maxBudget, seen);
+      const packed = packWithMedia(slice, maxBudget);
       if (packed.count) {
         const heading = scoped.length === 1 && currentChatName
           ? `# Active conversation in ${currentChatName} (Most recent messages)`
@@ -507,7 +533,7 @@ export class ContextEngine {
 
     const packHitsSection = (maxBudget) => {
       if (!hits.length || maxBudget <= 0) return;
-      const packed = packMessages(hits, maxBudget, seen);
+      const packed = packWithMedia(hits, maxBudget);
       if (packed.count) {
         sections.push(`# Search results for the question\n${packed.text}`);
         remaining -= packed.tokens;
@@ -570,8 +596,39 @@ export class ContextEngine {
       range,
       intent: resolvedIntent,
       qualityTier: tier,
+      focusMessageId: doc?.mediaAiIndex ? doc.id : null,
     };
   }
+
+  /**
+   * A document in scope that the question names by filename, with its text extracted on
+   * demand when it was never indexed (background indexing only covers opted-in chats).
+   */
+  async _namedDocument(query, scopedJids) {
+    if (typeof this.db.getRecentMediaMessages !== 'function') return null;
+    const jids = scopedJids.length ? scopedJids : [null];
+    const docs = jids.flatMap((chatJid) => this.db.getRecentMediaMessages({ chatJid, mediaType: 'document', limit: 100 }) || [])
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    const doc = documentNamedInQuery(docs, query);
+    if (!doc || doc.mediaAiIndex || !doc.mediaPath || typeof this.mediaIndexService?.indexMessageNow !== 'function') {
+      return doc;
+    }
+    await this.mediaIndexService.indexMessageNow(doc);
+    return this.db.getMessagesByRowIds?.([doc.id])?.[0] || doc;
+  }
+}
+
+/** Tokens for a named document: what the window leaves after system, history, answer and some chat context. */
+export function documentTokenBudget(budgets, contextBudget) {
+  const chatShare = Math.floor(contextBudget * 0.3);
+  const fromWindow = budgets?.numCtx
+    ? budgets.numCtx
+      - SYSTEM_PROMPT_TOKENS[budgets.compactPrompt ? 'compact' : 'full']
+      - (budgets.historyTokens || 0)
+      - (budgets.answerTokens || 0)
+      - chatShare
+    : contextBudget;
+  return Math.max(Math.floor(contextBudget * 0.7), Math.min(GPT_LIMITS.documentTokens, fromWindow));
 }
 
 /**

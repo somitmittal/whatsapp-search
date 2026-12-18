@@ -38,3 +38,8 @@ env.vercel
 
 # Local agent session notes (not for git)
 .agent-context/
+
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
