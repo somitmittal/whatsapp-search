@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('desktopApp', {
   isDesktop: true,
   platform: process.platform,
   getVersion: () => ipcRenderer.invoke('desktop:get-version'),
+  getUpdaterState: () => ipcRenderer.invoke('desktop:get-updater-state'),
   checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
   downloadUpdate: () => ipcRenderer.invoke('desktop:download-update'),
   installUpdate: () => ipcRenderer.invoke('desktop:install-update'),
