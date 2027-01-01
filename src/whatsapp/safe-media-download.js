@@ -74,6 +74,7 @@ export async function downloadEncryptedContentSafe(
 
   const response = await fetch(downloadUrl.toString(), {
     dispatcher: options?.dispatcher,
+    signal: options.signal,
     method: 'GET',
     headers,
   });

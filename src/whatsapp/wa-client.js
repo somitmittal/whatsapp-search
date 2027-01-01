@@ -4,7 +4,7 @@
  * Baileys implements the WhatsApp multi-device WS protocol directly.
  * No Puppeteer / headless browser → no bot-detection / "Can't link" errors.
  */
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from 'fs';
 import { rename, rm as rmAsync, writeFile } from 'fs/promises';
 import { createRequire } from 'module';
 import { extname, join } from 'path';
@@ -64,7 +64,7 @@ import {
   isPermanentMediaFailure,
   isTerminalMediaPath,
 } from './media-constants.js';
-import { buildMediaDownloadStub } from './media-download-stub.js';
+import { buildMediaDownloadStub, parseMediaDownloadStub } from './media-download-stub.js';
 import { downloadMediaMessageSafe } from './safe-media-download.js';
 import {
   audioSendContent,
@@ -240,7 +240,7 @@ export default class WaClient {
     onStatus, onProgress, onSyncActivityChange, onSearchQuery, onDisconnected, onMediaPath, onReaction,
     onResolvedDisplayName, onResolvedSenderName, onUnreadCounts, onMessageRevoked, onMessageEdited,
     onChatAvatar, onMessageReceipt, onLoadPendingMediaStubs, onLoadDeferredLargeVideos, onClearDeferredVideoPath, onMediaNeedsDownload, onMediaSettled,
-    onClaimMediaDownload, onReleaseMediaDownloadClaim,
+    onClaimMediaDownload, onReleaseMediaDownloadClaim, onLoadMediaPage,
   }) {
     this._authDir = authDir || join(config.dataDir, '.baileys_auth');
     this._configFile = configFile || join(config.dataDir, 'wa-config.json');
@@ -257,6 +257,11 @@ export default class WaClient {
     this._onSearchQuery = onSearchQuery;
     this._onDisconnected = onDisconnected;
     this._onMediaPath   = onMediaPath;
+    this._onLoadMediaPage = onLoadMediaPage;
+    this._mediaPage = null;
+    this._mediaSweepTimer = null;
+    this._mediaStorageLow = false;
+    this._activeMediaRows = new Set();
     this._onLoadPendingMediaStubs = onLoadPendingMediaStubs;
     this._onLoadDeferredLargeVideos = onLoadDeferredLargeVideos;
     this._onClearDeferredVideoPath = onClearDeferredVideoPath;
@@ -294,6 +299,7 @@ export default class WaClient {
     this._totalMsgs     = 0;
     /** WhatsApp-reported history transfer progress (0–100); null when the phone sends none. */
     this._historyProgress = null;
+    this._historyResyncAttempts = 0;
     this._syncDoneTimer = null;
     this._historyDone   = false;
     /** Prevents stacking multiple RECENT soft-reconnect timers. */
@@ -312,6 +318,7 @@ export default class WaClient {
     this._historySyncStarted = false;
     /** Rows queued through setImmediate but not yet handed to SQLite. */
     this._pendingHistoryRows = 0;
+    this._failedHistoryRows = 0;
     /** The idle timer fired while history rows were still draining. */
     this._finishSyncRequested = false;
     /** Grace extensions already granted when `_finishSync` fires with WhatsApp progress < 100%. */
@@ -379,7 +386,22 @@ export default class WaClient {
   }
 
   isMediaDraining() {
-    return Boolean(this._mediaDraining || this._mediaQueueLength() > 0);
+    return !this._mediaStorageLow && Boolean(this._mediaDraining || this._mediaQueueLength() > 0);
+  }
+
+  isMediaStorageLow() {
+    return this._mediaStorageLow;
+  }
+
+  _hasMediaSpace() {
+    try {
+      // Leave headroom for SQLite and the OS even if a large archive is available.
+      const { bavail, bsize } = statfsSync(existsSync(config.mediaDir) ? config.mediaDir : config.dataDir);
+      return bavail * bsize > 2 * 1024 ** 3;
+    } catch (err) {
+      console.warn('[WA] Cannot check media storage:', err.message);
+      return false;
+    }
   }
 
   isPhoneHistoryInflight() {
@@ -454,7 +476,7 @@ export default class WaClient {
   }
 
   /** Zero-touch retry hook: ask again automatically when the backoff gap expires. */
-  _scheduleHistoryRetry(remainingMs) {
+  _scheduleHistoryRetry(remainingMs, { stalled = false } = {}) {
     if (this._destroyed) return;
     clearTimeout(this._historyRetryTimer);
     const wait = Math.max(Math.ceil(Number(remainingMs) || 0), 1000);
@@ -462,6 +484,13 @@ export default class WaClient {
     this._historyRetryTimer = setTimeout(() => {
       this._historyRetryTimer = null;
       if (this._destroyed) return;
+      if (stalled) {
+        if (!this._sock || !this._historyDone) return;
+        if (this._phoneHistory?.paused || this.isPhoneHistoryInflight() || this._pendingHistoryRows) {
+          this._scheduleHistoryRetry(60_000, { stalled: true });
+          return;
+        }
+      }
       // Skip an already-fulfilled retry: if the archive landed while the timer waited,
       // a soft-reconnect now would just raise one more phone alert for nothing.
       try {
@@ -471,6 +500,7 @@ export default class WaClient {
           return;
         }
       } catch { /* proceed */ }
+      if (stalled) this._historyResyncAttempts = (this._historyResyncAttempts || 0) + 1;
       void this.requestHistoryResync({ auto: true });
     }, wait);
   }
@@ -1242,6 +1272,7 @@ export default class WaClient {
 
   async destroy() {
     this._destroyed = true;
+    clearTimeout(this._mediaSweepTimer);
     clearTimeout(this._flushTimer);
     clearTimeout(this._liveFlushTimer);
     this._liveFlushTimer = null;
@@ -1469,6 +1500,9 @@ export default class WaClient {
         // No socket means no history is arriving. Reopen the indexing gate for the whole
         // disconnect / reconnect-backoff window; `connection: 'open'` closes it again.
         this._historySyncStarted = false;
+        this._finishSyncRequested = false;
+        clearTimeout(this._historyRetryTimer);
+        this._historyRetryTimer = null;
         this._incompleteProgressExtensions = 0;
         // Cancel the idle timer so a mid-sync disconnect cannot fire `_finishSync()`
         // and permanently lock `initialHistorySyncDone: true` while waiting to reconnect.
@@ -1541,6 +1575,7 @@ export default class WaClient {
         this._avatarQueue = [];
         this._avatarQueued = new Set();
         this._historySyncStarted = true;
+        this._failedHistoryRows = 0;
         this._finishSyncRequested = false;
         this._incompleteProgressExtensions = 0;
         this._totalMsgs = 0;
@@ -1712,6 +1747,13 @@ export default class WaClient {
     // ── History sync (fires in one or more batches) ───────────────────────
     this._sock.ev.on('messaging-history.set', async ({ chats, messages, contacts, progress, syncType }) => {
       const isOnDemand = Number(syncType) === HISTORY_SYNC_TYPE_ON_DEMAND;
+      if (!isOnDemand && this._historyDone && this._historyRetryTimer) {
+        // A late batch resumed the stalled pass before its scheduled reconnect.
+        clearTimeout(this._historyRetryTimer);
+        this._historyRetryTimer = null;
+        this._historyDone = false;
+        this._acceptPhoneHistorySync = true;
+      }
       const reported = Number(progress);
       if (progress != null && Number.isFinite(reported)) {
         // Batches can arrive out of order; never let the bar move backwards.
@@ -2625,6 +2667,33 @@ export default class WaClient {
       });
   }
 
+  // Keep a locked transaction in flight until its retry settles. Inserts are
+  // idempotent by tenant/message id, including re-delivery after a reconnect.
+  _storeBatch(rows, onStored, attempt = 0) {
+    try {
+      this._onMessages?.(rows);
+    } catch (err) {
+      console.warn('[WA] Message batch insert failed:', err?.message || err);
+      if (attempt < 4 && /^SQLITE_(BUSY|LOCKED)(?:_|\b)/.test(err?.code || err?.message || '')) {
+        setTimeout(() => {
+          if (!this._destroyed) this._storeBatch(rows, onStored, attempt + 1);
+        }, 50 * 2 ** attempt);
+        return;
+      }
+      this._failedHistoryRows += rows.length;
+      onStored(false);
+      return;
+    }
+    onStored(true);
+  }
+
+  _finishAfterWrites() {
+    if (this._pendingHistoryRows === 0 && this._finishSyncRequested) {
+      this._finishSyncRequested = false;
+      this._finishSync();
+    }
+  }
+
   /**
    * Insert history in small chunks so SQLite + WebSocket work does not block the Baileys socket
    * (blocking here was causing connectionLost / reconnect loops when many chats loaded at once).
@@ -2646,60 +2715,48 @@ export default class WaClient {
     const drain = () => {
       if (offset >= items.length) {
         finishChunked();
-        if (this._pendingHistoryRows === 0 && this._finishSyncRequested) {
-          this._finishSyncRequested = false;
-          this._finishSync();
-        }
+        this._finishAfterWrites();
         return;
       }
       const slice = items.slice(offset, offset + chunkSize);
       offset += slice.length;
       let chunk = [];
-      try {
-        for (const item of slice) {
-          let row = item;
-          if (toRow) {
-            try { row = toRow(item); } catch (_) { row = null; }
+      for (const item of slice) {
+        let row = item;
+        if (toRow) {
+          try { row = toRow(item); } catch (_) { row = null; }
+        }
+        if (row) chunk.push(row);
+      }
+      if (keepDays > 0) {
+        const { keep, skipped } = filterRowsByRetention(chunk, { keepDays });
+        chunk = keep;
+        skippedOld += skipped;
+      }
+      const settled = (stored) => {
+        this._pendingHistoryRows -= slice.length;
+        if (stored && chunk.length && this._syncTiming && !this._syncTiming.firstRowsAt) {
+          this._syncTiming.firstRowsAt = Date.now();
+          console.log(`[WA][timing] first ${chunk.length} history msgs stored${this._timingSuffix()}`);
+        }
+        if (stored) this._totalMsgs += chunk.length;
+        this._emitSyncProgress();
+        const now = Date.now();
+        if (now - this._lastSyncingUiAt >= 1200) {
+          this._lastSyncingUiAt = now;
+          if (!this._uiPromotedAfterFirstHistoryBatch) {
+            this._setState('SYNCING', `Syncing… ${this._totalMsgs.toLocaleString()} messages received`);
           }
-          if (row) chunk.push(row);
         }
-        if (keepDays > 0) {
-          const { keep, skipped } = filterRowsByRetention(chunk, { keepDays });
-          chunk = keep;
-          skippedOld += skipped;
+        this._promoteUiWhileHistoryContinues();
+        if (offset < items.length) setImmediate(drain);
+        else {
+          finishChunked();
+          this._finishAfterWrites();
         }
-        if (chunk.length) {
-          try {
-            this._onMessages?.(chunk);
-          } catch (err) {
-            console.warn('[WA] History chunk insert failed:', err?.message || err);
-          }
-        }
-      } finally {
-        this._pendingHistoryRows = Math.max(0, this._pendingHistoryRows - slice.length);
-      }
-      if (chunk.length && this._syncTiming && !this._syncTiming.firstRowsAt) {
-        this._syncTiming.firstRowsAt = Date.now();
-        console.log(`[WA][timing] first ${chunk.length} history msgs stored${this._timingSuffix()}`);
-      }
-      this._totalMsgs += chunk.length;
-      this._emitSyncProgress();
-      const now = Date.now();
-      if (now - this._lastSyncingUiAt >= 1200) {
-        this._lastSyncingUiAt = now;
-        if (!this._uiPromotedAfterFirstHistoryBatch) {
-          this._setState('SYNCING', `Syncing… ${this._totalMsgs.toLocaleString()} messages received`);
-        }
-      }
-      this._promoteUiWhileHistoryContinues();
-      if (offset < items.length) setImmediate(drain);
-      else {
-        finishChunked();
-        if (this._pendingHistoryRows === 0 && this._finishSyncRequested) {
-          this._finishSyncRequested = false;
-          this._finishSync();
-        }
-      }
+      };
+      if (chunk.length) this._storeBatch(chunk, settled);
+      else settled(true);
     };
     drain();
   }
@@ -2742,7 +2799,7 @@ export default class WaClient {
       completed: 0,
       total: 0,
       messages: this._totalMsgs,
-      progress: done ? 100 : this._historyProgress,
+      progress: done && this._failedHistoryRows ? null : (this._historyProgress ?? (done ? 100 : null)),
       done,
       byChat: Object.fromEntries(this._syncByChat),
     });
@@ -2755,8 +2812,9 @@ export default class WaClient {
 
   _finishSync() {
     if (this._historyDone) return;
-    // `append` upserts share the short live batch timer and are not counted as history rows.
+    // `append` upserts share the short live batch timer.
     // Flush them now so the indexing hook cannot observe an incomplete message database.
+    this._finishSyncRequested = false;
     this._flushPendingBatch();
     if (this._pendingHistoryRows > 0) {
       this._finishSyncRequested = true;
@@ -2793,13 +2851,19 @@ export default class WaClient {
       return;
     }
 
+    if (this._acceptPhoneHistorySync && !cfg.initialHistorySyncDone && this._sock
+        && (progressIncomplete || this._failedHistoryRows) && (this._historyResyncAttempts || 0) < 2) {
+      this._scheduleHistoryRetry(Math.max(60_000, this._fullHistoryRemainingWaitMs(cfg)), { stalled: true });
+    }
     this._historyDone = true;
     this._incompleteProgressExtensions = 0;
     this._acceptPhoneHistorySync = false;
     if (!cfg.initialHistorySyncDone) {
       // Only lock out future FULL requireFullSync once we actually saw sync traffic or messages
       // and WhatsApp did not leave progress below 100%. Steady reconnects still accept RECENT.
-      if (progressIncomplete) {
+      if (this._failedHistoryRows) {
+        console.warn(`[WA] ${this._failedHistoryRows} rows failed to persist — history remains incomplete`);
+      } else if (progressIncomplete) {
         console.warn(
           `[WA] Sync stopped at ${this._historyProgress}% — leaving initialHistorySyncDone clear so next sync can continue`,
         );
@@ -2816,16 +2880,10 @@ export default class WaClient {
     this._stopEventBufferPump = null;
     this._syncByChat.clear();
     this._emitSyncProgress({ done: true });
-    console.log(`[WA] Sync complete — ${this._totalMsgs} messages${this._timingSuffix()}`);
+    console.log(`[WA] Sync pass ended — ${this._totalMsgs} messages${this._timingSuffix()}`);
     this._setState('READY', `${this._totalMsgs.toLocaleString()} messages ready`);
     this._sortDeferredMediaQueue();
-    // Re-queue pending media stubs from SQLite for background CDN drain.
-    // Cover a 30-day CDN window (not just the 5-day priority window) while keeping
-    // allowPhoneReupload false so this only fetches from CDN and never pings the phone.
-    const cdnWindowDays = Math.max(config.liveRecentWindowDays || 5, 30);
-    const recentSinceTs = Math.floor(Date.now() / 1000) - (cdnWindowDays * 24 * 60 * 60);
-    this._requeuePersistedPendingMedia(null, null, { sinceTs: recentSinceTs });
-    void this._drainMediaQueue();
+    this._resumeMediaBackfill();
     try { this._onHistorySyncComplete?.(); } catch (e) {
       console.warn('[WA] onHistorySyncComplete:', e.message);
     }
@@ -2902,6 +2960,7 @@ export default class WaClient {
   async requestHistoryResync({ auto = false } = {}) {
     if (this._destroyed) return;
     this._clearInitialHistorySyncFlag();
+    if (!auto) this._historyResyncAttempts = 0;
     this._forceFullHistoryOnce = !auto;
     this._historyDone = false;
     this._acceptPhoneHistorySync = true;
@@ -2943,7 +3002,12 @@ export default class WaClient {
     this._flushTimer = null;
     clearTimeout(this._liveFlushTimer);
     this._liveFlushTimer = null;
-    this._onMessages?.(this._pendingBatch.splice(0));
+    const rows = this._pendingBatch.splice(0);
+    this._pendingHistoryRows += rows.length;
+    this._storeBatch(rows, () => {
+      this._pendingHistoryRows -= rows.length;
+      this._finishAfterWrites();
+    });
   }
 
   _setState(state, message) {
@@ -3219,7 +3283,9 @@ export default class WaClient {
 
     // Stream decrypt → temp file → rename. Directly streams to disk to keep RAM minimal.
     const downloadToFile = async (message) => {
-      const stream = await downloadMediaMessageSafe(message, 'stream', {}, {
+      // A stalled CDN connection must not permanently occupy a worker.
+      const signal = AbortSignal.timeout(row.mediaType === 'video' ? 300_000 : 120_000);
+      const stream = await downloadMediaMessageSafe(message, 'stream', { signal }, {
         logger: this._mediaLogger,
         ...(allowPhoneReupload
           ? { reuploadRequest: (x) => this._sock.updateMediaMessage(x) }
@@ -3240,7 +3306,7 @@ export default class WaClient {
         },
       });
       try {
-        await pipeline(stream, limit, createWriteStream(tempPath, { flags: 'w' }));
+        await pipeline(stream, limit, createWriteStream(tempPath, { flags: 'w' }), { signal });
         await rmAsync(fullPath, { force: true });
         await rename(tempPath, fullPath);
         return bytes;
@@ -3281,6 +3347,7 @@ export default class WaClient {
         this._failedMediaDownloads.set(String(row.messageId), {
           chatJid: row.chatJid,
           failedAt: Date.now(),
+          expired: isPermanent,
           error: sanitized,
           statusCode: e?.statusCode ?? e?.status ?? null,
         });
@@ -3328,7 +3395,7 @@ export default class WaClient {
     return ts >= cutoff;
   }
 
-  _queueMediaDownload(msg, row) {
+  _queueMediaDownload(msg, row, { background = false } = {}) {
     if (!row?.mediaType || !MEDIA_FOR_INDEX.has(row.mediaType) || !this._sock) return;
     if (isTerminalMediaPath(row.mediaPath)) return;
     if (row.mediaPath && existsSync(row.mediaPath)) return;
@@ -3339,10 +3406,10 @@ export default class WaClient {
     if (row.messageId) this._queuedMediaIds.add(row.messageId);
     // Retain only the fields Baileys needs for media download rather than the full history
     // event object; large first syncs can otherwise keep substantial protocol metadata alive.
-    const slim = { msg: { key: msg.key, message: msg.message }, row };
+    const slim = { msg: { key: msg.key, message: msg.message }, row, background };
     queue.push(slim);
     const priorityMatch = this._priorityMediaChatJids.includes(row.chatJid);
-    if (this._historyDone || priorityMatch) this._drainMediaQueue().catch(() => {});
+    if (!background && (this._historyDone || priorityMatch)) this._drainMediaQueue().catch(() => {});
   }
 
   _mediaQueueLength(chatJid = null) {
@@ -3361,7 +3428,7 @@ export default class WaClient {
   }
 
   /**
-   * Resolve when this chat has nothing left in the media queues and a drain wave is not running.
+   * Resolve when this chat has nothing left in the media queues and none of its own downloads are active.
    * Used by expense reconciliation so date-span media is downloaded before extract.
    * @param {string} chatJid
    * @param {{ pollMs?: number }} [opts] pollMs defaults to WA_MEDIA_DRAIN_GAP_MS
@@ -3371,12 +3438,12 @@ export default class WaClient {
     const gap = Number(pollMs);
     if (!jid || !Number.isFinite(gap) || gap <= 0) return;
     let idleRounds = 0;
-    while (!this._destroyed && idleRounds < 2) {
+    while (!this._destroyed && !this._mediaStorageLow && idleRounds < 2) {
       const queued = this._mediaQueueLength(jid);
       if (queued > 0 && !this._mediaDraining) {
         this._drainMediaQueue().catch(() => {});
       }
-      if (queued === 0 && !this._mediaDraining) idleRounds += 1;
+      if (queued === 0 && ![...this._activeMediaRows].some((row) => row.chatJid === jid)) idleRounds += 1;
       else idleRounds = 0;
       if (idleRounds >= 2) return;
       await new Promise((r) => setTimeout(r, gap));
@@ -3509,7 +3576,7 @@ export default class WaClient {
       }
     }
     // Normal queues are empty. Check if there are deferred large videos to drain eventually!
-    if (this._historyDone && typeof this._onLoadDeferredLargeVideos === 'function') {
+    if (this._historyDone && !this._mediaPage && typeof this._onLoadDeferredLargeVideos === 'function') {
       const deferred = this._pullNextDeferredLargeVideoItem();
       if (deferred) return deferred;
     }
@@ -3552,9 +3619,14 @@ export default class WaClient {
 
   async _mediaDrainWorker() {
     while (!this._destroyed && this._sock) {
+      if (!this._hasMediaSpace()) {
+        this._mediaStorageLow = true;
+        return;
+      }
       const item = this._takeNextMediaQueueItem();
       if (!item) return;
       const { msg, row, isDeferredLargeVideo } = item;
+      this._activeMediaRows.add(row);
       let settledPath = null;
       let claimed = false;
       let reportOutcome = false;
@@ -3576,7 +3648,7 @@ export default class WaClient {
           return;
         }
         reportOutcome = true;
-        const allowPhoneReupload = this._phoneReuploadChatJids.has(row.chatJid)
+        const allowPhoneReupload = (!item.background && this._phoneReuploadChatJids.has(row.chatJid))
           || Boolean(row.messageId && this._retryMediaIds.has(row.messageId));
         const enriched = await this._enrichRowWithMedia(msg, row, {
           allowPhoneReupload,
@@ -3592,6 +3664,7 @@ export default class WaClient {
           this._skippedOversizeMediaIds.set(String(row.messageId), row.chatJid);
         }
       } finally {
+        this._activeMediaRows.delete(row);
         if (row.messageId && !requeuedForDisconnect) {
           this._queuedMediaIds.delete(row.messageId);
           this._retryMediaIds.delete(row.messageId);
@@ -3601,7 +3674,7 @@ export default class WaClient {
           try {
             if (reportOutcome) {
               if (settledPath) this._onMediaPath?.(row.messageId, settledPath);
-              else this._onMediaSettled?.(row.messageId);
+              else this._onMediaSettled?.(row.messageId, this._failedMediaDownloads.get(String(row.messageId))?.expired === true);
             }
           } finally {
             this._onReleaseMediaDownloadClaim?.(row.messageId);
@@ -3612,19 +3685,55 @@ export default class WaClient {
     }
   }
 
+  _resumeMediaBackfill() {
+    clearTimeout(this._mediaSweepTimer);
+    if (this._destroyed || !this._sock || !this._historyDone) return;
+    if (this._onLoadMediaPage) {
+      // Newest first, including the archive beyond the old 30-day cutoff. Revisit
+      // expired leases, late history and transient failures even without a reconnect.
+      this._mediaPage ??= { before: null };
+      this._mediaSweepTimer = setTimeout(() => this._resumeMediaBackfill(), 15 * 60_000);
+      this._mediaSweepTimer.unref?.();
+    }
+    void this._drainMediaQueue().catch((err) => console.warn('[WA] media backfill:', err.message));
+  }
+
+  _loadNextMediaPage() {
+    const { rows, next } = this._onLoadMediaPage(this._mediaPage.before);
+    this._mediaPage = next ? { before: next } : null;
+    for (const { mediaDownloadJson, ...row } of rows) {
+      const msg = parseMediaDownloadStub(mediaDownloadJson);
+      if (msg) this._queueMediaDownload(msg, row, { background: true });
+    }
+    this._sortDeferredMediaQueue();
+  }
+
   async _drainMediaQueue() {
     if (this._mediaDraining) return;
     // Full archive waits until history finishes; prioritized open chats may drain during sync.
     if (!this._historyDone && !this._priorityMediaChatJids.length) return;
+    this._mediaStorageLow = false;
     this._mediaDraining = true;
     this._notifySyncActivity();
     const workers = Math.max(1, config.waMediaDrainConcurrency || 1);
     let restarted = false;
     try {
-      await Promise.all(Array.from({ length: workers }, () => this._mediaDrainWorker()));
+      do {
+        if (this._historyDone && this._sock && this._mediaPage && !this._mediaQueueLength()) {
+          this._loadNextMediaPage();
+        }
+        // A per-item exception must not start another worker pool while peers are active.
+        const results = await Promise.allSettled(Array.from({ length: workers }, () => this._mediaDrainWorker()));
+        for (const result of results) {
+          if (result.status === 'rejected') console.warn('[WA] media worker:', result.reason?.message);
+        }
+        if (!this._mediaPage || this._mediaStorageLow) break;
+        this._notifySyncActivity();
+        await new Promise((resolve) => setImmediate(resolve));
+      } while (this._historyDone && this._sock && !this._destroyed);
     } finally {
       this._mediaDraining = false;
-      if (this._historyDone && this._mediaQueueLength() && !this._destroyed && this._sock) {
+      if (!this._mediaStorageLow && this._historyDone && this._mediaQueueLength() && !this._destroyed && this._sock) {
         restarted = true;
         this._drainMediaQueue().catch(() => {});
       }

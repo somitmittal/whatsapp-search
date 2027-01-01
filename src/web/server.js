@@ -761,6 +761,8 @@ export default class WebServer {
     const pendingMedia = (comp.pendingMediaWithStub || 0) + (comp.pendingMediaStubless || 0);
     const hasIncompleteHistory = !initialHistorySyncDone || comp.chatsAwaitingHistory > 0;
     const hasIncompleteMedia = pendingMedia > 0;
+    const deferred = comp.pendingMediaDeferred || 0;
+    const remaining = Math.max(0, comp.pendingMediaWithStub - deferred);
     const incomplete = Boolean(
       !syncing
       && waConfigured
@@ -770,7 +772,7 @@ export default class WebServer {
 
     const messages = st.syncStats?.totalMessages || 0;
     let progress = st.syncStats?.progress ?? null;
-    if (!activeHistorySync && phoneHistoryInflight) {
+    if (!activeHistorySync && (phoneHistoryInflight || mediaDraining)) {
       progress = null;
     } else if (incomplete && (progress == null || progress >= 100)) {
       if (comp.rosterTotal > 0 && comp.chatsAwaitingHistory > 0) {
@@ -792,11 +794,13 @@ export default class WebServer {
     } else if (phoneHistoryInflight) {
       label = 'Pulling older messages from phone…';
     } else if (mediaDraining) {
-      label = comp.pendingMediaWithStub > 0
-        ? `Downloading media… (${comp.pendingMediaWithStub} remaining)`
+      label = remaining || deferred
+        ? `Downloading media… (${remaining} remaining${deferred ? `, ${deferred} awaiting retry` : ''})`
         : 'Downloading WhatsApp media…';
     } else if (incomplete) {
-      if (!initialHistorySyncDone) {
+      if (wa?.isMediaStorageLow?.() && hasIncompleteMedia) {
+        label = 'Media paused · Downloads resume automatically when more than 2 GB is free.';
+      } else if (!initialHistorySyncDone) {
         if (st.waState === 'DISCONNECTED' || st.waState === 'LOADING') {
           label = 'Connecting to resume WhatsApp history sync…';
         } else if (comp.chatsAwaitingHistory > 0) {
@@ -804,6 +808,8 @@ export default class WebServer {
         } else {
           label = 'WhatsApp history sync incomplete — open a chat to pull older messages';
         }
+      } else if (deferred && !remaining && !comp.chatsAwaitingHistory && !comp.pendingMediaStubless) {
+        label = `${deferred} media awaiting retry · Open the chat to retry from your phone`;
       } else if (comp.chatsAwaitingHistory > 0 && pendingMedia > 0) {
         label = `Sync incomplete · ${comp.chatsAwaitingHistory} chats awaiting history · ${pendingMedia} media pending`;
       } else if (comp.chatsAwaitingHistory > 0) {
@@ -1226,6 +1232,7 @@ export default class WebServer {
           this._expenseReconciliationService?.enqueueMessage?.(messageId, tid);
         });
       },
+      onLoadMediaPage: (before) => runWithTenant(tid, () => this.db.pendingMediaPage(before)),
       onLoadPendingMediaStubs: (chatJid) => {
         return runWithTenant(tid, () => {
           const out = [];
@@ -1283,9 +1290,10 @@ export default class WebServer {
       onMediaNeedsDownload: (messageId) => runWithTenant(tid, () => this.db.mediaNeedsDownload(messageId)),
       onClaimMediaDownload: (messageId) => runWithTenant(tid, () => this.db.claimMediaDownload(messageId)),
       onReleaseMediaDownloadClaim: (messageId) => runWithTenant(tid, () => this.db.releaseMediaDownloadClaim(messageId)),
-      onMediaSettled: (messageId) => {
+      onMediaSettled: (messageId, expired) => {
         st._syncCompCache = null;
         runWithTenant(tid, () => {
+          this.db.deferMediaDownload(messageId, expired);
           const chatJid = this.db.getMessageChatJid(messageId);
           this._broadcast(
             { type: 'message-media-ready', data: { messageId: String(messageId), chatJid } },

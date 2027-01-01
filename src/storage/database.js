@@ -1109,6 +1109,9 @@ export default class Database {
         ON messages(tenant_id, chat_jid, timestamp);
         CREATE INDEX IF NOT EXISTS idx_messages_tenant_chat_ts_id
         ON messages(tenant_id, chat_jid, timestamp DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_media_backfill
+        ON messages(tenant_id, timestamp DESC, id DESC)
+        WHERE media_download_json IS NOT NULL AND (media_path IS NULL OR trim(media_path) = '');
         CREATE INDEX IF NOT EXISTS idx_recent_media
         ON messages(tenant_id, media_type, timestamp DESC) WHERE media_type IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_pending_media
@@ -1159,6 +1162,9 @@ export default class Database {
   _migrateMediaDownloadJsonColumn() {
     try {
       const cols = this._db.prepare('PRAGMA table_info(messages)').all();
+      if (!cols.some((c) => c.name === 'media_retry_at')) {
+        this._db.exec('ALTER TABLE messages ADD COLUMN media_retry_at INTEGER');
+      }
       if (!cols.some((c) => c.name === 'media_download_json')) {
         this._db.exec('ALTER TABLE messages ADD COLUMN media_download_json TEXT');
         console.log('[DB] Added messages.media_download_json');
@@ -2614,12 +2620,42 @@ export default class Database {
     if (!mid || !raw) return 0;
     const t = getCurrentTenantId();
     const r = this._db.prepare(`
-      UPDATE messages SET media_download_json = ?
+      UPDATE messages SET media_download_json = ?,
+        media_retry_at = CASE WHEN media_download_json = ? THEN media_retry_at END
       WHERE tenant_id = ? AND message_id = ?
         AND media_type IS NOT NULL AND trim(media_type) != ''
         AND (media_path IS NULL OR trim(media_path) = '')
-    `).run(raw, t, mid);
+    `).run(raw, raw, t, mid);
     return r.changes ?? 0;
+  }
+
+  // Traverse a shrinking queue without OFFSET. Rows with identical timestamps need
+  // the id tie-breaker, including when a failed or malformed stub stays pending.
+  pendingMediaPage(before = null) {
+    const limit = 128;
+    const rows = this._db.prepare(`
+      SELECT id, timestamp, message_id AS messageId, chat_jid AS chatJid,
+             media_type AS mediaType, media_download_json AS mediaDownloadJson
+      FROM messages
+      WHERE tenant_id = ? AND media_download_json IS NOT NULL
+        AND (media_path IS NULL OR trim(media_path) = '')
+        AND (media_retry_at IS NULL OR media_retry_at <= unixepoch())
+        AND media_type IN ('image','audio','document','sticker','video')
+        AND chat_jid NOT LIKE '%@imported'
+        AND (timestamp, id) < (?, ?)
+      ORDER BY timestamp DESC, id DESC LIMIT ?
+    `).all(getCurrentTenantId(), before?.timestamp ?? Number.MAX_SAFE_INTEGER,
+      before?.id ?? Number.MAX_SAFE_INTEGER, limit);
+    const last = rows.at(-1);
+    return { rows, next: rows.length === limit ? { timestamp: last.timestamp, id: last.id } : null };
+  }
+
+  deferMediaDownload(messageId, expired) {
+    // A missing CDN file can still be refreshed by an explicit phone retry.
+    this._db.prepare(`
+      UPDATE messages SET media_retry_at = unixepoch() + ?
+      WHERE tenant_id = ? AND message_id = ? AND (media_path IS NULL OR trim(media_path) = '')
+    `).run(expired ? 7 * 86400 : 900, getCurrentTenantId(), messageId);
   }
 
   /**
@@ -2881,6 +2917,8 @@ export default class Database {
 
     const mediaRow = this._db.prepare(`
       SELECT
+        SUM(CASE WHEN media_retry_at > unixepoch() AND media_download_json IS NOT NULL
+          AND trim(media_download_json) != '' THEN 1 ELSE 0 END) AS deferred,
         SUM(CASE WHEN media_download_json IS NOT NULL AND trim(media_download_json) != '' THEN 1 ELSE 0 END) AS withStub,
         SUM(CASE WHEN media_download_json IS NULL OR trim(media_download_json) = '' THEN 1 ELSE 0 END) AS stubless
       FROM messages
@@ -2897,6 +2935,7 @@ export default class Database {
       chatsAwaitingHistory,
       rosterTotal: chatsWithMessages + chatsAwaitingHistory,
       pendingMediaWithStub,
+      pendingMediaDeferred: Number(mediaRow?.deferred || 0),
       pendingMediaStubless,
     };
   }
