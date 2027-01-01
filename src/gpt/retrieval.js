@@ -1,4 +1,5 @@
 import { GPT_LIMITS, estimateTokens } from './limits.js';
+import { referenceQuery } from '../search/reference-query.js';
 import { heuristicDecompose } from './query-decomposer.js';
 
 /** Reciprocal-rank-fusion constant from Cormack et al. (2009). */
@@ -62,11 +63,14 @@ function shortDate(ts) {
 }
 
 /** One compact line per message; `[m123]` is the citation handle the model echoes back. */
-export function formatMessageLine(m, { withChat = true, maxChars = GPT_LIMITS.messageChars } = {}) {
+export function formatMessageLine(m, { withChat = true, maxChars = GPT_LIMITS.messageChars, reference = null } = {}) {
   const body = messageBody(m).replace(/\s+/g, ' ');
-  const clipped = body.length > maxChars
-    ? `${body.slice(0, maxChars - 1)}…`
-    : body;
+  let clipped = body;
+  if (body.length > maxChars) {
+    const pos = reference ? body.toLowerCase().indexOf(reference.toLowerCase()) : -1;
+    const start = Math.max(0, Math.min(pos - Math.floor(maxChars / 2), body.length - maxChars + 2));
+    clipped = start ? `…${body.slice(start, start + maxChars - 2)}…` : `${body.slice(0, maxChars - 1)}…`;
+  }
   const chat = withChat && m.chatName ? ` · ${m.chatName}` : '';
   return `[m${m.id}] ${shortDate(m.timestamp)}${chat} · ${m.sender || 'Unknown'}: ${clipped}`;
 }
@@ -75,7 +79,7 @@ export function formatMessageLine(m, { withChat = true, maxChars = GPT_LIMITS.me
  * Packs messages into a token budget, grouped by chat and in time order,
  * so the model reads conversations rather than a bag of hits.
  */
-export function packMessages(messages, budgetTokens, seen = new Set(), { expandMedia = 0 } = {}) {
+export function packMessages(messages, budgetTokens, seen = new Set(), { expandMedia = 0, reference = null } = {}) {
   const byChat = new Map();
   const lineChars = new Map();
   let used = 0;
@@ -87,10 +91,10 @@ export function packMessages(messages, budgetTokens, seen = new Set(), { expandM
     // Media questions need the OCR/extracted text itself, not its first line.
     const expand = expanded < expandMedia && Boolean(m.mediaAiIndex);
     let maxChars = expand ? GPT_LIMITS.mediaChars : GPT_LIMITS.messageChars;
-    let cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars })) + 1;
+    let cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars, reference })) + 1;
     if (expand && used + cost > budgetTokens) {
       maxChars = GPT_LIMITS.messageChars;
-      cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars })) + 1;
+      cost = estimateTokens(formatMessageLine(m, { withChat: false, maxChars, reference })) + 1;
     }
     if (used + cost > budgetTokens) break;
     if (maxChars > GPT_LIMITS.messageChars) expanded += 1;
@@ -105,7 +109,7 @@ export function packMessages(messages, budgetTokens, seen = new Set(), { expandM
   const blocks = [];
   for (const { name, rows } of byChat.values()) {
     rows.sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
-    blocks.push(`## ${name}\n${rows.map((r) => formatMessageLine(r, { withChat: false, maxChars: lineChars.get(r) })).join('\n')}`);
+    blocks.push(`## ${name}\n${rows.map((r) => formatMessageLine(r, { withChat: false, maxChars: lineChars.get(r), reference })).join('\n')}`);
   }
   return { text: blocks.join('\n\n'), tokens: used, count, expanded };
 }
@@ -292,6 +296,7 @@ export async function hybridSearch({
   intent = null,
   neighborRadius = GPT_LIMITS.neighborRadius,
 }) {
+  const reference = referenceQuery(query);
   const k = Math.max(limit * 2, 10);
   const ranged = startTs != null || endTs != null;
 
@@ -352,7 +357,7 @@ export async function hybridSearch({
     for (const sq of resolvedIntent.semanticQueries) addVariant(sq);
   }
   // Cap distinct query variants to avoid query explosion
-  const queryList = variants.slice(0, 4);
+  const queryList = reference ? [reference] : variants.slice(0, 4);
   if (!queryList.length && typeof query === 'string') queryList.push(query);
 
   // 3. Parallel FTS5 queries across all variants
@@ -362,17 +367,17 @@ export async function hybridSearch({
 
   // 4. Vector search
   const vectorQuery = resolvedIntent?.cleanedQuery || (typeof query === 'string' ? query : '');
-  const vecPromise = embeddings && vectorQuery
+  const vecPromise = !reference && embeddings && vectorQuery
     ? embeddings.searchSimilar(vectorQuery, chatJid, k).catch(() => [])
     : Promise.resolve([]);
 
   // 4b. Structured Media Retrieval (for documents/PDFs/images/videos)
   const LEX_STOP = new Set(['the', 'and', 'for', 'from', 'with', 'find', 'show', 'give', 'tell', 'where', 'what', 'when', 'that', 'this', 'have', 'sent', 'received', 'shared']);
   const mediaKeywords = (resolvedIntent?.lexicalQueries || [])
-    .flatMap((q) => String(q || '').toLowerCase().replace(/[^\p{L}\p{N}._-]+/gu, ' ').split(/\s+/))
+    .flatMap((q) => String(q || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}._-]+/gu, ' ').split(/\s+/))
     .filter((w) => w.length >= 2 && !LEX_STOP.has(w));
   const structuredMediaPromise = Promise.resolve().then(() => {
-    if (typeof db.getRecentMediaMessages === 'function' && (modality || resolvedIntent?.fileExt)) {
+    if (!reference && typeof db.getRecentMediaMessages === 'function' && (modality || resolvedIntent?.fileExt)) {
       try {
         return db.getRecentMediaMessages({
           chatJid,
@@ -391,7 +396,7 @@ export async function hybridSearch({
 
   // 4c. Conversation Chunk Search (session blocks)
   const chunkSearchPromise = Promise.resolve().then(() => {
-    if (typeof db.searchConversationChunksFts === 'function' && typeof query === 'string' && query.trim()) {
+    if (!reference && typeof db.searchConversationChunksFts === 'function' && typeof query === 'string' && query.trim()) {
       try {
         return db.searchConversationChunksFts(query.trim(), chatJid, 5) || [];
       } catch (e) {
@@ -403,7 +408,7 @@ export async function hybridSearch({
 
   // 4d. "What did <person> share in the last image?" — that person's latest media, with no
   // keyword filter (the question's words describe the ask, not the image text).
-  const namedSender = (modality || resolvedIntent?.fileExt) && chatJid && !outboundOnly
+  const namedSender = !reference && (modality || resolvedIntent?.fileExt) && chatJid && !outboundOnly
     && typeof db.getChatSenderNames === 'function' && typeof query === 'string'
     ? senderNamedInQuery(db.getChatSenderNames(chatJid), query)
     : null;
@@ -492,7 +497,7 @@ export async function hybridSearch({
   ]);
   const rawQueryTokens = String(resolvedIntent?.cleanedQuery || (typeof query === 'string' ? query : ''))
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}._-]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}._-]+/gu, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !RERANK_STOP.has(w));
   const rerankTokens = [...new Set(rawQueryTokens)];
@@ -542,10 +547,14 @@ export async function hybridSearch({
     if (multiplier !== 1.0) score.set(id, currentScore * multiplier);
   }
 
+  // Re-check scope after fusion. In particular, chunk member IDs and vector
+  // results are hydrated by tenant-wide row ID, independently of FTS filters.
+  const allowedChats = chatJid ? new Set([chatJid, ...(db.getLinkedJids?.(chatJid) || [])]) : null;
+  const inRange = m => !ranged || (m.timestamp >= (startTs ?? 0) && m.timestamp <= (endTs ?? Infinity));
   const ranked = [...score.entries()]
     .sort((a, b) => b[1] - a[1])
     .map(([id]) => rowsById.get(id))
-    .filter((m) => m && (!ranged || (m.timestamp >= (startTs ?? 0) && m.timestamp <= (endTs ?? Infinity))))
+    .filter(m => m && (!allowedChats || allowedChats.has(m.chatJid)) && inRange(m))
     .slice(0, limit);
 
   const out = [];
@@ -560,7 +569,7 @@ export async function hybridSearch({
       ? db.getChatNeighbors(hit.chatJid, hit.timestamp, hit.id, radius)
       : [];
     for (const m of [hit, ...around]) {
-      if (seen.has(m.id)) continue;
+      if (seen.has(m.id) || !inRange(m) || (allowedChats && !allowedChats.has(m.chatJid))) continue;
       const isDirect = directHitIds.has(m.id);
       // Filter out redundant/boilerplate short neighbor chatter (e.g. repeated "ok", "yes", emoji)
       if (!isDirect) {

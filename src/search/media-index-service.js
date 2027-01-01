@@ -1,5 +1,6 @@
 import { createRequire } from 'module';
-import { readFileSync } from 'fs';
+import { readFile } from 'node:fs/promises';
+import { getCurrentTenantId } from '../storage/tenant-context.js';
 import { basename, extname } from 'path';
 import { createHash } from 'node:crypto';
 import config from '../config.js';
@@ -76,8 +77,11 @@ function providerSupportsInlineVideoCaption(provider) {
  * images, video, audio, stickers, and documents (PDF body + filenames).
  */
 export default class MediaIndexService {
-  constructor({ db, getProvider, getPriorityChatJid = null, isWaLive = null, shouldDefer = null }) {
+  constructor({ db, getProvider, getPriorityChatJid = null, isWaLive = null, shouldDefer = null, onIndexed = null }) {
     this._db = db;
+    this._onIndexed = onIndexed;
+    this._inFlight = new Map();
+    this._ocrInFlight = new Map();
     this._getProvider = getProvider;
     /** @type {(() => string|null)|null} */
     this._getPriorityChatJid = typeof getPriorityChatJid === 'function' ? getPriorityChatJid : null;
@@ -101,7 +105,7 @@ export default class MediaIndexService {
 
   /** Call when the user picks a priority chat (same as thread-summary priority). */
   notePriorityChange() {
-    this._preemptRequested = true;
+    this._preemptRequested = this._running;
   }
 
   setProvider(provider) {
@@ -121,16 +125,17 @@ export default class MediaIndexService {
     this._activeProvider()?.cancelPull?.();
   }
 
-  /** Debounced kick after new rows or path updates. */
-  scheduleProcess() {
-    if (this._scheduled) clearTimeout(this._scheduled);
+  // Coalesce bursts without postponing indexing indefinitely during a sync.
+  scheduleProcess(delay = 100, skipFailed = false) {
+    if (this._scheduled) return;
     this._scheduled = setTimeout(() => {
       this._scheduled = null;
-      this.processPending().catch((e) => console.warn('[MediaIndex]', e.message));
-    }, 1500);
+      this.processPending(12, { drain: true, skipFailed }).catch((e) => console.warn('[MediaIndex]', e.message));
+    }, delay);
+    this._scheduled.unref?.();
   }
 
-  async processPending(limit = 12) {
+  async processPending(limit = 12, { drain = false, skipFailed = false } = {}) {
     if (this._shouldDefer?.()) {
       if (!this._loggedDefer) {
         this._loggedDefer = true;
@@ -147,6 +152,7 @@ export default class MediaIndexService {
 
     this._running = true;
     let done = 0;
+    let hasJobs = false;
     let brokeEarly = false;
     let deferred = false;
     try {
@@ -157,7 +163,7 @@ export default class MediaIndexService {
       const sourceScopes = waLive ? ['live', 'imported'] : ['imported', 'live'];
       let jobs = this._db.getPendingMediaIndexJobs(limit, prio, {
         waLive,
-        sourceScope: sourceScopes[0],
+        sourceScope: sourceScopes[0], skipFailed,
         recentCutoffTs,
       });
       // A batch belongs to exactly one source queue. Only inspect the secondary source
@@ -165,10 +171,11 @@ export default class MediaIndexService {
       if (jobs.length === 0) {
         jobs = this._db.getPendingMediaIndexJobs(limit, prio, {
           waLive,
-          sourceScope: sourceScopes[1],
+          sourceScope: sourceScopes[1], skipFailed,
           recentCutoffTs,
         });
       }
+      hasJobs = jobs.length > 0;
       for (const job of jobs) {
         if (this._preemptRequested || this._shouldDefer?.()) {
           brokeEarly = true;
@@ -185,8 +192,9 @@ export default class MediaIndexService {
     if (done > 0) {
       console.log(`[MediaIndex] Indexed ${done} media item(s)`);
     }
-    if (brokeEarly && !deferred) {
-      this.scheduleProcess();
+    // Failed paths are retried by the slow poll, never in a tight drain loop.
+    if (!deferred && (brokeEarly || (drain && hasJobs))) {
+      this.scheduleProcess(25, true);
     }
     return done;
   }
@@ -284,7 +292,7 @@ export default class MediaIndexService {
       }
       if (['.png', '.jpg', '.jpeg', '.webp'].includes(ext) || (ext === '.pdf' && (!body || body.length < 50))) {
         try {
-          ocrText = await defaultPaddleOcr.extractText(mediaPath, buffer);
+          ocrText = await this._ocr(sha256, mediaPath, buffer);
         } catch (e) {
           console.warn(`[MediaIndex] Document OCR ${messageId}:`, e.message);
         }
@@ -296,11 +304,41 @@ export default class MediaIndexService {
 
     const cap = String(mediaCaption || '').trim();
     const combined = [cap, fn, body, ocrText].filter(Boolean).join('\n').trim().slice(0, DOCUMENT_INDEX_CHARS);
-    this._db.updateMediaIndexResult?.(messageId, { text: combined || fn || cap || '', status: 'indexed' });
-    return true;
+    return this._db.updateMediaIndexResult?.(messageId, {
+      text: combined || fn || cap || '', status: 'indexed', expectedPath: mediaPath,
+    }) !== 0;
   }
 
   async _indexOne(job, { fastOnly = false } = {}) {
+    // Concurrent tool calls share one extraction. A JIT lookup must never
+    // start a provider call, so keep the two modes separate.
+    const key = JSON.stringify([getCurrentTenantId(), job.messageId, job.mediaPath, fastOnly]);
+    if (this._inFlight.has(key)) return this._inFlight.get(key);
+    const task = this._extract(job, fastOnly);
+    this._inFlight.set(key, task);
+    try {
+      const ok = await task;
+      if (ok) this._onIndexed?.();
+      return ok;
+    } finally {
+      this._inFlight.delete(key);
+    }
+  }
+
+  async _ocr(sha256, mediaPath, buffer) {
+    if (!sha256) return '';
+    const key = JSON.stringify([getCurrentTenantId(), sha256]);
+    if (this._ocrInFlight.has(key)) return this._ocrInFlight.get(key);
+    const task = defaultPaddleOcr.extractText(mediaPath, buffer);
+    this._ocrInFlight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this._ocrInFlight.delete(key);
+    }
+  }
+
+  async _extract(job, fastOnly) {
     const provider = this._activeProvider();
     const { messageId, mediaType, mediaPath } = job;
     const fallback = buildFallbackMediaIndex(job);
@@ -310,18 +348,19 @@ export default class MediaIndexService {
       return false;
     }
 
-    this._db.updateMediaIndexResult?.(messageId, { status: 'processing', error: null });
-
+    // Keep the previous FTS text and vector available until the replacement
+    // is ready. A crash during extraction leaves this row eligible for retry.
     let buffer;
     try {
-      buffer = readFileSync(mediaPath);
+      buffer = await readFile(mediaPath);
     } catch (e) {
       console.warn(`[MediaIndex] read ${mediaPath}:`, e.message);
       if (fallback) {
-        this._db.updateMediaIndexResult?.(messageId, { text: fallback, status: 'failed', error: `Could not read media file: ${e.message}` });
-        return true;
+        return this._db.updateMediaIndexResult?.(messageId, {
+          text: fallback, status: 'failed', error: `Could not read media file: ${e.message}`, expectedPath: mediaPath,
+        }) !== 0;
       }
-      this._db.updateMediaIndexResult?.(messageId, { status: 'failed', error: e.message });
+      this._db.updateMediaIndexResult?.(messageId, { status: 'failed', error: e.message, expectedPath: mediaPath });
       return false;
     }
 
@@ -344,27 +383,26 @@ export default class MediaIndexService {
     } else {
       if (mediaType === 'image' || mediaType === 'sticker') {
         try {
-          ocrText = await defaultPaddleOcr.extractText(mediaPath, buffer);
+          ocrText = await this._ocr(sha256, mediaPath, buffer);
         } catch (ocrErr) {
           console.warn(`[MediaIndex] OCR ${messageId}:`, ocrErr.message);
         }
       }
 
-      const b64 = buffer.toString('base64');
       const mime = guessMimeForFile(mediaType, mediaPath);
 
       if (!fastOnly) {
         try {
           if (mediaType === 'audio') {
             if (provider && typeof provider.transcribeAudio === 'function') {
-              aiText = await provider.transcribeAudio(b64, mime);
+              aiText = await provider.transcribeAudio(buffer.toString('base64'), mime);
             }
           } else if (mediaType === 'video') {
             if (providerSupportsInlineVideoCaption(provider) && typeof provider.caption === 'function') {
-              aiText = await provider.caption(b64, mime);
+              aiText = await provider.caption(buffer.toString('base64'), mime);
             }
           } else if ((mediaType === 'image' || mediaType === 'sticker') && await canCaptionImages(provider)) {
-            aiText = await provider.caption(b64, mime);
+            aiText = await provider.caption(buffer.toString('base64'), mime);
           }
         } catch (e) {
           console.warn(`[MediaIndex] LLM ${messageId}:`, e.message);
@@ -386,11 +424,12 @@ export default class MediaIndexService {
 
     const unsupported = isUnsupportedProviderOutput(aiText);
     const parts = [ocrText, aiText, fallback].filter(Boolean);
-    let finalText = parts.join('\n').trim().slice(0, 12000);
+    const finalText = parts.join('\n').trim().slice(0, 12000);
 
     const hasIndexedContent = Boolean(ocrText || aiText);
     if (!finalText) {
       this._db.updateMediaIndexResult?.(messageId, {
+        expectedPath: mediaPath,
         status: unsupported ? 'unsupported' : 'failed',
         error: unsupported ? `Provider ${provider?.name || 'none'} does not support ${mediaType} indexing.` : 'No indexable content returned.',
       });
@@ -398,11 +437,11 @@ export default class MediaIndexService {
     }
 
     const status = hasIndexedContent ? 'indexed' : (unsupported ? 'unsupported' : 'indexed');
-    this._db.updateMediaIndexResult?.(messageId, {
+    return this._db.updateMediaIndexResult?.(messageId, {
+      expectedPath: mediaPath,
       text: finalText,
       status,
       error: (!hasIndexedContent && unsupported) ? `Only filename/caption metadata is searchable; ${provider?.name || 'current provider'} does not support ${mediaType} indexing.` : null,
-    });
-    return true;
+    }) !== 0;
   }
 }

@@ -206,6 +206,7 @@ async function main() {
   const mediaIndexService = new MediaIndexService({
     db,
     getProvider: () => mediaIndexProvider,
+    onIndexed: () => embeddingIndexService.scheduleProcess(),
     getPriorityChatJid: () => summaryService.getPriorityChatForTenant(getCurrentTenantId()),
     isWaLive,
     shouldDefer: isWaHistoryBusy,
@@ -331,31 +332,21 @@ async function main() {
   // Background daily-summary polling disabled to keep Ollama/LLMs 100% idle and responsive for user Ask AI.
   // Summaries can still be generated on-demand via manual user action if needed.
 
-  let mediaIndexInterval = setInterval(async () => {
-    try {
-      if (webServer.isTenantWaHistoryBusy(defaultTenantId)) return;
-      if (!hasIndexWork()) return;
-      await runWithTenant(defaultTenantId, async () => {
-        await mediaIndexService.processPending(12);
-      });
-    } catch { /* */ }
-  }, 120_000);
-
-  let embeddingIndexInterval = setInterval(async () => {
-    try {
-      if (webServer.isTenantWaHistoryBusy(defaultTenantId)) return;
-      if (!hasIndexWork()) return;
-      await runWithTenant(defaultTenantId, async () => {
-        await embeddingIndexService.processPending(12);
-      });
-    } catch { /* */ }
-  }, 120_000);
+  // The slow poll recovers missed events and retries failures. Each kick drains
+  // eligible work in small batches with a yield between them.
+  function scheduleIndexing() {
+    if (webServer.isTenantWaHistoryBusy(defaultTenantId) || !hasIndexWork()) return;
+    runWithTenant(defaultTenantId, () => {
+      mediaIndexService.scheduleProcess();
+      embeddingIndexService.scheduleProcess();
+    });
+  }
+  const indexInterval = setInterval(scheduleIndexing, 120_000);
 
   const shutdown = async () => {
     console.log('\nShutting down...');
     if (typeof summaryInterval !== 'undefined') clearInterval(summaryInterval);
-    clearInterval(mediaIndexInterval);
-    clearInterval(embeddingIndexInterval);
+    clearInterval(indexInterval);
     await webServer.destroyAllWhatsAppClients();
     webServer.stop();
     await terminateMiniLmEncoder();
@@ -366,6 +357,7 @@ async function main() {
   process.on('SIGTERM', shutdown);
 
   await webServer.start();
+  scheduleIndexing();
 
   console.log('Server ready.');
   if (config.waSyncFullHistory) {

@@ -1,3 +1,4 @@
+import { referenceQuery } from '../search/reference-query.js';
 import { GROUNDING_PROMPT_RULES } from '../search/grounding.js';
 import { getSmbProfileFromDb, synthesisSystemAddon } from '../smb/profiles.js';
 import { memoryPromptBlock } from './user-memory.js';
@@ -290,7 +291,10 @@ export class ContextEngine {
     const budget = budgets.contextTokens;
     const tier = qualityTier || budgets.qualityTier || resolveQualityTier(provider);
     const windowRadius = budgets.scopedWindowRadius || GPT_LIMITS.scopedWindowRadius;
-    const neighborRadius = budgets.neighborRadius || GPT_LIMITS.neighborRadius;
+    // For standalone reference numbers extra timeline/semantic evidence can
+    // introduce a different order or receipt, even when the exact lookup misses.
+    const reference = !skipSearch && referenceQuery(query);
+    const neighborRadius = reference ? 0 : budgets.neighborRadius || GPT_LIMITS.neighborRadius;
     const range = detectTimeRange(query);
     const broad = isBroadQuery(query);
     const isSituationalRecent = /\b(?:where\s+(?:are|r)\s+we|where\s+we\s+(?:heading|meeting|going)|did\s+(?:you|they)\s+leave|what\s+did\s+(?:he|she|they)\s+(?:just\s+)?say)\b/i.test(String(query || ''));
@@ -306,7 +310,7 @@ export class ContextEngine {
     // Tier A: always start with heuristic (+ directory entity resolve). Tier C / thin Tier B may upgrade via LLM.
     let resolvedIntent = intent || heuristicDecompose(query, { directory: this.directory });
     // Enrich entities against roster even when caller passed a heuristic intent without directory.
-    if (Array.isArray(resolvedIntent?.candidateEntities)) {
+    if (!reference && Array.isArray(resolvedIntent?.candidateEntities)) {
       const extra = heuristicDecompose(query, { directory: this.directory }).candidateEntities || [];
       resolvedIntent = {
         ...resolvedIntent,
@@ -316,7 +320,7 @@ export class ContextEngine {
 
     const resolveEntityJids = (intentObj) => {
       const out = [];
-      if (!intentObj || skipSearch) return out;
+      if (!intentObj || skipSearch || reference) return out;
       for (const ent of intentObj.candidateEntities || []) {
         const resolved = this.directory.resolve(ent);
         if (resolved?.chatJid && !scoped.includes(resolved.chatJid) && !out.includes(resolved.chatJid)) {
@@ -339,8 +343,10 @@ export class ContextEngine {
 
     const pinnedPrior = [];
     const seenPriorIds = new Set();
+    const allowedPrior = scoped.length && priorCitedMessages?.length
+      ? new Set(scoped.flatMap(jid => [jid, ...(this.db.getLinkedJids?.(jid) || [])])) : null;
     for (const m of (priorCitedMessages || [])) {
-      if (!m || seenPriorIds.has(m.id)) continue;
+      if (reference || !m || seenPriorIds.has(m.id) || (allowedPrior && !allowedPrior.has(m.chatJid))) continue;
       seenPriorIds.add(m.id);
       pinnedPrior.push({ ...m, chatName: m.chatName || this.directory.name(m.chatJid) });
       if (typeof this.db.getChatNeighbors === 'function') {
@@ -372,7 +378,7 @@ export class ContextEngine {
       jids.map((jid) => hybridSearch({
         db: this.db,
         embeddings: this.embeddings,
-        query: intentObj?.cleanedQuery || query,
+        query: reference || intentObj?.cleanedQuery || query,
         chatJid: jid,
         startTs: withRange ? (range?.startTs ?? null) : null,
         endTs: withRange ? (range?.endTs ?? null) : null,
@@ -391,6 +397,7 @@ export class ContextEngine {
     if (
       !overview
       && !skipSearch
+      && !reference
       && provider
       && shouldLlmDecompose(tier, resolvedIntent, query, { thinHits })
     ) {
@@ -448,7 +455,7 @@ export class ContextEngine {
     const timelineJids = scoped.length
       ? scoped
       : (pinnedPrior.length ? [] : anchoredJids.slice(0, 2));
-    if (timelineJids.length) {
+    if (!reference && timelineJids.length) {
       const perChat = Math.max(1, Math.floor((range || broad ? GPT_LIMITS.maxMessagesInContext : (scoped.length ? 25 : 10)) / timelineJids.length));
       for (const jid of timelineJids) {
         const linkedJids = typeof this.db.getLinkedJids === 'function' ? this.db.getLinkedJids(jid) : [jid];
@@ -483,7 +490,7 @@ export class ContextEngine {
 
     // "Summarise <document name>": the document's own text is the evidence. It gets the
     // room left in the model's window, and chat context shrinks to ~30% of the budget.
-    const doc = skipSearch ? null : await this._namedDocument(query, scoped);
+    const doc = skipSearch || reference ? null : await this._namedDocument(query, scoped);
     if (doc?.mediaAiIndex) {
       const docTokens = documentTokenBudget(budgets, budget);
       const fullText = String(doc.mediaAiIndex).replace(/\s+/g, ' ').trim();
@@ -512,7 +519,7 @@ export class ContextEngine {
     // Shared across sections: the first media hits packed get their full OCR text.
     let expandMediaLeft = (resolvedIntent?.modality || resolvedIntent?.fileExt) ? GPT_LIMITS.expandedMediaHits : 0;
     const packWithMedia = (rows, maxBudget) => {
-      const packed = packMessages(rows, maxBudget, seen, { expandMedia: expandMediaLeft });
+      const packed = packMessages(rows, maxBudget, seen, { expandMedia: expandMediaLeft, reference });
       expandMediaLeft -= packed.expanded || 0;
       return packed;
     };
@@ -553,7 +560,7 @@ export class ContextEngine {
 
     // Tier A: when scoped to one chat, pack a contiguous window around the top hit
     // (SQLite only — helps small models that won't CALL read).
-    if (scoped.length === 1 && hits.length > 0 && remaining > 200 && typeof this.db.getChatNeighbors === 'function') {
+    if (!reference && scoped.length === 1 && hits.length > 0 && remaining > 200 && typeof this.db.getChatNeighbors === 'function') {
       const top = hits[0];
       try {
         const around = this.db.getChatNeighbors(

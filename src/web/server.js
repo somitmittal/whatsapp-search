@@ -524,8 +524,13 @@ export default class WebServer {
     this._getCachedTotalStats(tid, { force: true });
     // Never auto-request phone history here. Linked-device dumps need the phone awake;
     // locking the screen aborts them and WhatsApp retries with “syncing stopped” alerts.
-    // AI indexing is opt-in only (per-chat toggle). Do not kick off summaries/media/embeddings
-    // here — that used to hammer the LLM after every history sync.
+    // Resume only eligible work deferred during ingestion. Do not start summary
+    // generation or opt new chats into AI indexing when history completes.
+    runWithTenant(tid, () => {
+      if (!config.indexAutoEnabled && !this.db.listIndexOptInJids?.().length) return;
+      this._mediaIndexService?.scheduleProcess?.();
+      this._embeddingIndexService?.scheduleProcess?.();
+    });
     // Newest chats first. The client holds the queue until history sync has finished.
     this._enqueueChatAvatars(tid, waClient);
     if (waClient?.syncResolvedNamesToDb) {
@@ -2212,7 +2217,7 @@ export default class WebServer {
         void runWithTenant(tid, async () => {
           try {
             await this.summaryService?.indexPendingDays?.();
-            await this._embeddingIndexService?.processPending?.(12);
+            await this._embeddingIndexService?.processPending?.(12, { drain: true });
           } catch (err) {
             console.error('[priority-index]', err.message);
           }
@@ -2335,7 +2340,7 @@ export default class WebServer {
         void runWithTenant(tid, async () => {
           try {
             await this.summaryService?.indexPendingDays?.();
-            await this._embeddingIndexService?.processPending?.(12);
+            await this._embeddingIndexService?.processPending?.(12, { drain: true });
           } catch (err) {
             console.error('[priority-load]', err.message);
           }
@@ -4445,7 +4450,7 @@ Score 1.0 = directly answers the query. Score 0.0 = completely unrelated.`;
         void runWithTenant(tid, async () => {
           try {
             await this.summaryService?.indexPendingDays?.();
-            await this._embeddingIndexService?.processPending?.(12);
+            await this._embeddingIndexService?.processPending?.(12, { drain: true });
           } catch (err) {
             console.error('[summaries/priority-chat]', err.message);
           }
@@ -4637,7 +4642,7 @@ Score 1.0 = directly answers the query. Score 0.0 = completely unrelated.`;
           try {
             await this.summaryService?.indexPendingDays?.();
             this._mediaIndexService?.scheduleProcess?.();
-            await this._embeddingIndexService?.processPending?.(12);
+            await this._embeddingIndexService?.processPending?.(12, { drain: true });
           } catch (err) {
             console.error('[summaries/index-toggle]', err.message);
           }

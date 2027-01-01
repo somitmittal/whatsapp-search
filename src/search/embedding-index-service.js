@@ -28,18 +28,21 @@ export default class EmbeddingIndexService {
     this._unavailable = false;
     this._vectorCache = new Map();
     this._writeVersion = 0;
+    this._queries = new Map();
+    this._rankings = new Map();
   }
 
-  scheduleProcess() {
-    if (this._scheduled) clearTimeout(this._scheduled);
+  scheduleProcess(delay = 100) {
+    if (this._scheduled) return;
     this._scheduled = setTimeout(() => {
       this._scheduled = null;
-      this.processPending().catch((e) => console.warn('[Embeddings]', e.message));
-    }, 1500);
+      this.processPending(DEFAULT_BATCH, { drain: true }).catch((e) => console.warn('[Embeddings]', e.message));
+    }, delay);
+    this._scheduled.unref?.();
   }
 
   notePriorityChange() {
-    this._preemptRequested = true;
+    this._preemptRequested = this._running;
   }
 
   /** True while an embedding batch is in flight — drives the sidebar sync indicator. */
@@ -47,7 +50,7 @@ export default class EmbeddingIndexService {
     return this._running;
   }
 
-  async processPending(limit = DEFAULT_BATCH) {
+  async processPending(limit = DEFAULT_BATCH, { drain = false } = {}) {
     if (this._shouldDefer?.()) return 0;
     if (this._unavailable) return 0;
     if (this._running) {
@@ -56,7 +59,7 @@ export default class EmbeddingIndexService {
     }
     this._running = true;
     let done = 0;
-    let brokeEarly = false;
+    let more = false;
     try {
       const prio = this._getPriorityChatJid?.() ?? null;
       const waLive = this._isWaLive ? this._isWaLive() !== false : true;
@@ -75,46 +78,33 @@ export default class EmbeddingIndexService {
           recentCutoffTs,
         });
       }
-      const ready = [];
-      for (const job of jobs) {
-        const text = embeddableText(job);
-        if (!text) {
-          this._db.upsertMessageEmbedding({
-            messageRowid: job.id,
-            model: this._modelId,
-            dim: 0,
-            vector: Buffer.alloc(0),
-            sourceHash: embeddingSourceHash(''),
-          });
-          continue;
-        }
-        ready.push({ job, text, hash: embeddingSourceHash(text) });
+      if (!jobs.length) return 0;
+      const texts = jobs.map(embeddableText);
+      const unique = [...new Set(texts.filter(Boolean))];
+      const vectors = unique.length ? await this._encode(unique) : [];
+      if (vectors?.length !== unique.length) {
+        throw new Error(`encoder returned ${vectors?.length ?? 0} vectors for ${unique.length} texts`);
       }
-      if (ready.length) {
-        const vectors = await this._encode(ready.map((r) => r.text));
-        if (!vectors?.length || vectors.length !== ready.length) {
-          throw new Error(`encoder returned ${vectors?.length ?? 0} vectors for ${ready.length} texts`);
-        }
-        for (let i = 0; i < ready.length; i++) {
-          if (this._shouldDefer?.()) {
-            brokeEarly = true;
-            break;
-          }
-          const vec = vectors[i];
-          this._db.upsertMessageEmbedding({
-            messageRowid: ready[i].job.id,
-            model: this._modelId,
-            dim: vec.length,
-            vector: packF32(vec),
-            sourceHash: ready[i].hash,
-          });
-          done += 1;
-          if (this._preemptRequested) {
-            brokeEarly = true;
-            break;
-          }
+      if (this._shouldDefer?.()) return 0;
+      const byText = new Map(unique.map((text, i) => [text, vectors[i]]));
+      const batch = jobs.map((job, i) => {
+        const vector = byText.get(texts[i]);
+        return {
+          job, messageRowid: job.id, model: this._modelId, dim: vector?.length ?? 0,
+          vector: vector ? packF32(vector) : Buffer.alloc(0),
+          sourceHash: embeddingSourceHash(texts[i]),
+        };
+      });
+      // Finish the already encoded batch. Priority is re-read before the next one.
+      if (this._db.saveEmbeddingBatch) {
+        done = this._db.saveEmbeddingBatch(batch);
+      } else {
+        for (const row of batch) {
+          this._db.upsertMessageEmbedding(row);
+          if (row.dim) done++;
         }
       }
+      more = drain || this._preemptRequested;
     } catch (err) {
       const msg = err?.message || String(err);
       if (/Cannot find package|Cannot find module|Failed to fetch|network/i.test(msg)) {
@@ -131,7 +121,7 @@ export default class EmbeddingIndexService {
       this._writeVersion += 1;
       console.log(`[Embeddings] Indexed ${done} message(s)`);
     }
-    if (brokeEarly) this.scheduleProcess();
+    if (more) this.scheduleProcess(25);
     return done;
   }
 
@@ -144,18 +134,43 @@ export default class EmbeddingIndexService {
   async searchSimilar(query, chatJid = null, k = 30) {
     const q = String(query || '').trim();
     if (!q || this._unavailable) return [];
+    // Most workspaces start with only FTS. Avoid even loading the model
+    // until the requested scope has semantic candidates.
+    if (!this._cachedVectors(chatJid).length) return [];
+    const queryKey = JSON.stringify([getCurrentTenantId(), q]);
+    let pending = this._queries.get(queryKey);
+    if (!pending) {
+      pending = Promise.resolve().then(() => this._encode([q])).then(rows => rows?.[0]);
+      if (this._queries.size >= 64) this._queries.delete(this._queries.keys().next().value);
+      this._queries.set(queryKey, pending);
+    }
     let qvec;
     try {
-      const encoded = await this._encode([q]);
-      qvec = encoded?.[0];
+      qvec = await pending;
     } catch (err) {
+      this._queries.delete(queryKey);
       console.warn('[Embeddings] query encode:', err.message);
       return [];
     }
-    if (!qvec?.length) return [];
-
+    if (!qvec?.length) {
+      this._queries.delete(queryKey);
+      return [];
+    }
+    // A background batch or edit can commit while the query is encoding.
     const rows = this._cachedVectors(chatJid);
-    return topKByCosine(qvec, rows.filter((r) => r.vector.length === qvec.length), k);
+    const key = JSON.stringify([queryKey, this._scopeKey(chatJid), k]);
+    let results = this._rankings.get(key);
+    if (!results) {
+      results = topKByCosine(qvec, rows, k);
+      if (this._rankings.size >= 64) this._rankings.delete(this._rankings.keys().next().value);
+      this._rankings.set(key, results);
+    }
+    return results.map(row => ({ ...row }));
+  }
+
+  _scopeKey(chatJid) {
+    const scope = chatJid ? this._db.getLinkedJids?.(chatJid) ?? [chatJid] : null;
+    return JSON.stringify([getCurrentTenantId(), scope]);
   }
 
   _loadVectors(chatJid = null) {
@@ -169,12 +184,18 @@ export default class EmbeddingIndexService {
 
   /** Vectors stay unpacked in memory until the next embedding write. Caches scoped & archive-wide. */
   _cachedVectors(chatJid = null) {
-    const tenant = getCurrentTenantId();
-    const key = `${tenant}:${chatJid || '*'}`;
+    const version = this._db.embeddingRevision?.() ?? this._writeVersion;
+    if (this._revision !== version) {
+      this._revision = version;
+      this._vectorCache.clear();
+      this._rankings.clear();
+    }
+    const key = this._scopeKey(chatJid);
     const hit = this._vectorCache.get(key);
-    if (hit && hit.version === this._writeVersion) return hit.rows;
+    if (hit) return hit;
     const rows = this._loadVectors(chatJid);
-    this._vectorCache.set(key, { version: this._writeVersion, rows });
+    if (this._vectorCache.size >= 16) this._vectorCache.delete(this._vectorCache.keys().next().value);
+    this._vectorCache.set(key, rows);
     return rows;
   }
 

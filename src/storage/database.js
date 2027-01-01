@@ -2,6 +2,7 @@ import { createRequire } from 'module';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import config from '../config.js';
+import { referenceQuery } from '../search/reference-query.js';
 import { buildSearchText } from '../search/fact-extract.js';
 import { getCurrentTenantId } from './tenant-context.js';
 import {
@@ -72,6 +73,11 @@ function looksLikePhoneOnly(str) {
   const d = str.replace(/\s/g, '').replace(/^\+/, '');
   return /^\d{8,20}$/.test(d);
 }
+
+// Keep the partial index predicate identical to the on-demand lookup.
+const LOCAL_MEDIA = `media_path IS NOT NULL AND trim(media_path) NOT IN ('', '${MEDIA_UNAVAILABLE_PATH}', '${MEDIA_TOO_LARGE_PATH}')`;
+const PENDING_MEDIA = `${LOCAL_MEDIA}
+  AND (media_ai_index IS NULL OR trim(media_ai_index) = '' OR media_index_status IN ('pending', 'failed'))`;
 
 export default class Database {
   constructor(opts = null) {
@@ -171,7 +177,37 @@ export default class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_message_embeddings_tenant_model
         ON message_embeddings(tenant_id, model);
+      CREATE TRIGGER IF NOT EXISTS invalidate_message_vector
+      AFTER UPDATE OF text, media_caption, media_ai_index ON messages
+      WHEN old.text IS NOT new.text OR old.media_caption IS NOT new.media_caption
+        OR old.media_ai_index IS NOT new.media_ai_index
+      BEGIN
+        DELETE FROM message_embeddings WHERE message_rowid = old.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS remove_message_vector AFTER DELETE ON messages BEGIN
+        DELETE FROM message_embeddings WHERE message_rowid = old.id;
+      END;
+
+      -- Track only vector writes on this connection. Receipts, chat reads and GPT
+      -- conversation writes must not force a full reload of the vector archive.
+      CREATE TEMP TABLE embedding_revision (revision INTEGER);
+      INSERT INTO embedding_revision VALUES (0);
+      CREATE TEMP TRIGGER vector_insert AFTER INSERT ON message_embeddings BEGIN
+        UPDATE embedding_revision SET revision = revision + 1;
+      END;
+      CREATE TEMP TRIGGER vector_update AFTER UPDATE ON message_embeddings BEGIN
+        UPDATE embedding_revision SET revision = revision + 1;
+      END;
+      CREATE TEMP TRIGGER vector_delete AFTER DELETE ON message_embeddings BEGIN
+        UPDATE embedding_revision SET revision = revision + 1;
+      END;
     `);
+  }
+
+  embeddingRevision() {
+    this._readVectorRevision ??= this._db.prepare('SELECT revision FROM embedding_revision').pluck();
+    this._readDataVersion ??= this._db.prepare('PRAGMA data_version').pluck();
+    return `${this._readVectorRevision.get()}:${this._readDataVersion.get()}`;
   }
 
   _ensureThreadFactsStatusColumn() {
@@ -467,16 +503,18 @@ export default class Database {
     const cols = `id, message_id AS messageId, chat_jid AS chatJid, chat_name AS chatName, sender, text,
       media_type AS mediaType, media_path AS mediaPath, media_caption AS mediaCaption,
       media_ai_index AS mediaAiIndex, quoted_payload AS quotedPayload, timestamp`;
-    const before = this._db.prepare(`
+    this._neighborsBefore ??= this._db.prepare(`
       SELECT ${cols} FROM messages
-      WHERE tenant_id = ? AND chat_jid = ? AND (timestamp < ? OR (timestamp = ? AND id < ?))
+      WHERE tenant_id = ? AND chat_jid = ? AND (timestamp, id) < (?, ?)
       ORDER BY timestamp DESC, id DESC LIMIT ?
-    `).all(t, chatJid, timestamp, timestamp, messageRowid, n);
-    const after = this._db.prepare(`
+    `);
+    this._neighborsAfter ??= this._db.prepare(`
       SELECT ${cols} FROM messages
-      WHERE tenant_id = ? AND chat_jid = ? AND (timestamp > ? OR (timestamp = ? AND id > ?))
+      WHERE tenant_id = ? AND chat_jid = ? AND (timestamp, id) > (?, ?)
       ORDER BY timestamp ASC, id ASC LIMIT ?
-    `).all(t, chatJid, timestamp, timestamp, messageRowid, n);
+    `);
+    const before = this._neighborsBefore.all(t, chatJid, timestamp, messageRowid, n);
+    const after = this._neighborsAfter.all(t, chatJid, timestamp, messageRowid, n);
     return [...before.reverse(), ...after];
   }
 
@@ -1071,6 +1109,12 @@ export default class Database {
         ON messages(tenant_id, chat_jid, timestamp);
         CREATE INDEX IF NOT EXISTS idx_messages_tenant_chat_ts_id
         ON messages(tenant_id, chat_jid, timestamp DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_recent_media
+        ON messages(tenant_id, media_type, timestamp DESC) WHERE media_type IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_pending_media
+        ON messages(tenant_id, timestamp DESC, chat_jid) WHERE ${PENDING_MEDIA};
+        CREATE INDEX IF NOT EXISTS idx_chat_pending_media
+        ON messages(tenant_id, chat_jid, timestamp DESC) WHERE ${PENDING_MEDIA};
       `);
     } catch (e) {
       console.warn('[DB] idx_messages_tenant_chat_ts:', e.message);
@@ -3080,32 +3124,21 @@ export default class Database {
     const t = getCurrentTenantId();
     const r = this._db.prepare('UPDATE messages SET media_ai_index = ? WHERE tenant_id = ? AND message_id = ?')
       .run(text ?? '', t, messageId);
-    this._deleteEmbeddingByMessageId(messageId);
     return r.changes ?? 0;
   }
 
-  updateMediaIndexResult(messageId, { text = '', status = 'indexed', error = null } = {}) {
+  updateMediaIndexResult(messageId, { text = '', status = 'indexed', error = null, expectedPath = null } = {}) {
     if (!messageId) return 0;
     const t = getCurrentTenantId();
-    const changes = this._db.prepare(`
+    // A revoke or replacement may arrive while an OCR/provider request is in flight.
+    this._publishMedia ??= this._db.prepare(`
       UPDATE messages
       SET media_ai_index = ?, media_index_status = ?, media_index_error = ?
-      WHERE tenant_id = ? AND message_id = ?
-    `).run(text ?? '', status, error ? String(error).slice(0, 500) : null, t, messageId).changes ?? 0;
-    this._deleteEmbeddingByMessageId(messageId);
-    return changes;
-  }
-
-  _deleteEmbeddingByMessageId(messageId) {
-    if (!messageId) return;
-    const t = getCurrentTenantId();
-    this._db.prepare(`
-      DELETE FROM message_embeddings
-      WHERE tenant_id = ?
-        AND message_rowid IN (
-          SELECT id FROM messages WHERE tenant_id = ? AND message_id = ?
-        )
-    `).run(t, t, messageId);
+      WHERE tenant_id = ? AND message_id = ? AND (? IS NULL OR media_path = ?)
+    `);
+    return this._publishMedia.run(
+      text ?? '', status, error ? String(error).slice(0, 500) : null, t, messageId, expectedPath, expectedPath,
+    ).changes;
   }
 
   /**
@@ -3171,63 +3204,68 @@ export default class Database {
     return `CASE WHEN ${col} LIKE '%@broadcast' OR ${col} LIKE '%@newsletter' OR ${col} LIKE '%@bot' THEN 1 ELSE 0 END, `;
   }
 
-  /**
-   * Rows with downloaded media that still need caption/transcribe (media_ai_index IS NULL).
-   * When `priorityChatJid` is set, rows in that chat are ordered before others (same global newest-first within each tier).
-   */
-  getPendingMediaIndexJobs(limit = 12, priorityChatJid = null, opts = {}) {
+  // Order chats once, then seek directly into their timestamp indexes. Neither a
+  // full archive GROUP BY nor a global sort of all unprocessed messages is needed
+  // for the default opt-in queue. Recency tiers follow naturally from DESC order.
+  _pendingJobs(limit, priorityChatJid, opts, model = null) {
     const n = Math.max(1, Math.min(Number(limit) || 12, 40));
     const t = getCurrentTenantId();
-    const normalizedOpts = typeof opts === 'boolean' ? { waLive: opts } : (opts || {});
-    const {
-      waLive = true,
-      sourceScope = 'all',
-      recentCutoffTs = 0,
-    } = normalizedOpts;
-    const prio = priorityChatJid && String(priorityChatJid).trim()
-      ? String(priorityChatJid).trim()
-      : null;
-    const sourceFilter = sourceScope === 'live'
-      ? `AND m.chat_jid NOT LIKE '%@imported'`
-      : (sourceScope === 'imported' ? `AND m.chat_jid LIKE '%@imported'` : '');
-    const vis = sourceScope === 'all' ? this._visibilityOrderSql(waLive, 'm.chat_jid') : '';
-    const feed = this._feedOrderSql('m.chat_jid');
-    const recentOrder = Number(recentCutoffTs) > 0
-      ? 'CASE WHEN a.chat_last_ts >= ? THEN 0 ELSE 1 END, '
-      : '';
-    const orderArgs = Number(recentCutoffTs) > 0 ? [Number(recentCutoffTs)] : [];
-    const gate = this._indexEligibilitySql('m.chat_jid');
-    const select = `
-      WITH chat_activity AS (
-        SELECT chat_jid, MAX(timestamp) AS chat_last_ts, COUNT(*) AS msg_count
-        FROM messages WHERE tenant_id = ? GROUP BY chat_jid
-      )
-      SELECT m.id, m.message_id AS messageId, m.chat_jid AS chatJid,
-             m.media_type AS mediaType, m.media_path AS mediaPath,
-             m.media_caption AS mediaCaption, m.text AS text,
-             m.media_index_status AS mediaIndexStatus, m.media_index_error AS mediaIndexError
+    const { waLive = true, sourceScope = 'all', skipFailed = false } =
+      typeof opts === 'boolean' ? { waLive: opts } : (opts || {});
+    const prio = String(priorityChatJid || '').trim();
+    const source = sourceScope === 'live' ? "AND a.chat_jid NOT LIKE '%@imported'"
+      : sourceScope === 'imported' ? "AND a.chat_jid LIKE '%@imported'" : '';
+    const gate = config.indexAutoEnabled ? this._indexEligibilitySql('a.chat_jid') : null;
+    const media = model === null;
+    const activity = gate ? `
+      SELECT chat_jid, MAX(timestamp) AS chat_last_ts, COUNT(*) AS msg_count
+      FROM messages WHERE tenant_id = ? GROUP BY chat_jid` : `
+      SELECT o.chat_jid, (SELECT MAX(m.timestamp) FROM messages m
+        WHERE m.tenant_id = o.tenant_id AND m.chat_jid = o.chat_jid) AS chat_last_ts
+      FROM index_opt_in o WHERE o.tenant_id = ?`;
+    const vis = sourceScope === 'all' ? this._visibilityOrderSql(waLive, 'a.chat_jid') : '';
+    const chats = this._db.prepare(`
+      WITH activity AS (${activity})
+      SELECT a.chat_jid, ${media ? 'a.chat_last_ts' : 'COALESCE(r.last_message_ts, a.chat_last_ts)'} AS last_ts
+      FROM activity a
+      ${media ? '' : 'LEFT JOIN chat_roster r ON r.tenant_id = ? AND r.chat_jid = a.chat_jid'}
+      WHERE ${gate?.sql || '1'} ${source}
+      ORDER BY CASE WHEN a.chat_jid = ? THEN 0 ELSE 1 END,
+               ${vis}${this._feedOrderSql('a.chat_jid')}last_ts DESC
+    `).all(t, ...(media ? [] : [t]), ...(gate?.args || []), prio);
+    if (!chats.length) return [];
+    const stmt = this._db.prepare(media ? `
+      SELECT id, message_id AS messageId, chat_jid AS chatJid,
+             media_type AS mediaType, media_path AS mediaPath, media_caption AS mediaCaption,
+             text, media_index_status AS mediaIndexStatus, media_index_error AS mediaIndexError, timestamp
+      FROM messages WHERE tenant_id = ? AND chat_jid = ?
+        AND ${PENDING_MEDIA}
+        AND media_type IN ('image', 'audio', 'video', 'sticker', 'document')
+        AND (media_ai_index IS NULL OR media_index_status IN ('pending', 'failed'))
+        ${skipFailed ? "AND media_index_status IS NOT 'failed'" : ''}
+      ORDER BY timestamp DESC LIMIT ?` : `
+      SELECT m.id, m.message_id AS messageId, m.chat_jid AS chatJid, m.sender, m.text,
+             m.media_caption AS mediaCaption, m.media_ai_index AS mediaAiIndex, m.timestamp
       FROM messages m
-      INNER JOIN chat_activity a ON a.chat_jid = m.chat_jid
-      WHERE m.tenant_id = ?
-        ${sourceFilter}
-        AND ${gate.sql}
-        AND m.media_path IS NOT NULL AND trim(m.media_path) != ''
-        AND m.media_type IN ('image', 'audio', 'video', 'sticker', 'document')
-        AND (m.media_ai_index IS NULL OR m.media_index_status IN ('pending', 'failed'))
-    `;
-    if (prio) {
-      return this._db.prepare(`
-        ${select}
-        ORDER BY CASE WHEN m.chat_jid = ? THEN 0 ELSE 1 END,
-                 ${vis}${feed}${recentOrder}a.chat_last_ts DESC, m.timestamp DESC
-        LIMIT ?
-      `).all(t, t, ...gate.args, prio, ...orderArgs, n);
+      WHERE m.tenant_id = ? AND m.chat_jid = ?
+        AND NOT EXISTS (SELECT 1 FROM message_embeddings e WHERE e.message_rowid = m.id AND e.model = ?)
+        AND (trim(m.text) != '' OR trim(m.media_caption) != '' OR trim(m.media_ai_index) != '')
+      ORDER BY m.timestamp DESC LIMIT ?`);
+    const jobs = [];
+    for (const chat of chats) {
+      const args = media ? [] : [model];
+      const rows = stmt.all(t, chat.chat_jid, ...args, n - jobs.length);
+      for (const row of rows) {
+        if (!media) row.chat_last_ts = chat.last_ts;
+        jobs.push(row);
+      }
+      if (jobs.length === n) break;
     }
-    return this._db.prepare(`
-      ${select}
-      ORDER BY ${vis}${feed}${recentOrder}a.chat_last_ts DESC, m.timestamp DESC
-      LIMIT ?
-    `).all(t, t, ...gate.args, ...orderArgs, n);
+    return jobs;
+  }
+
+  getPendingMediaIndexJobs(limit = 12, priorityChatJid = null, opts = {}) {
+    return this._pendingJobs(limit, priorityChatJid, opts);
   }
 
   /**
@@ -3246,8 +3284,7 @@ export default class Database {
       FROM messages
       WHERE tenant_id = ?
         AND chat_jid = ?
-        AND media_path IS NOT NULL AND trim(media_path) != ''
-        AND (media_ai_index IS NULL OR trim(media_ai_index) = '' OR media_index_status IN ('pending', 'failed'))
+        AND ${PENDING_MEDIA}
     `;
     const params = [t, chatJid];
     if (sender) {
@@ -3276,8 +3313,7 @@ export default class Database {
              timestamp
       FROM messages
       WHERE tenant_id = ?
-        AND media_path IS NOT NULL AND trim(media_path) != ''
-        AND (media_ai_index IS NULL OR trim(media_ai_index) = '' OR media_index_status IN ('pending', 'failed'))
+        AND ${PENDING_MEDIA}
     `;
     const params = [t];
     if (sender) {
@@ -3296,65 +3332,32 @@ export default class Database {
   }
 
   getPendingEmbeddingJobs(limit = 12, priorityChatJid = null, modelId = '', opts = {}) {
-    const n = Math.max(1, Math.min(Number(limit) || 12, 40));
+    return this._pendingJobs(limit, priorityChatJid, opts, String(modelId || ''));
+  }
+
+  // OCR or an edit may have changed the source while MiniLM was running.
+  // Validate and commit a whole batch atomically, including placeholder markers.
+  saveEmbeddingBatch(rows) {
+    this._embeddingSource ??= this._db.prepare(`
+      SELECT 1 FROM messages WHERE tenant_id = ? AND id = ?
+        AND text IS ? AND media_caption IS ? AND media_ai_index IS ?
+    `);
     const t = getCurrentTenantId();
-    const model = String(modelId || '');
-    const normalizedOpts = typeof opts === 'boolean' ? { waLive: opts } : (opts || {});
-    const {
-      waLive = true,
-      sourceScope = 'all',
-      recentCutoffTs = 0,
-    } = normalizedOpts;
-    const prio = priorityChatJid && String(priorityChatJid).trim()
-      ? String(priorityChatJid).trim()
-      : null;
-    const sourceFilter = sourceScope === 'live'
-      ? `AND m.chat_jid NOT LIKE '%@imported'`
-      : (sourceScope === 'imported' ? `AND m.chat_jid LIKE '%@imported'` : '');
-    const hasText = `(
-           (text IS NOT NULL AND trim(text) != '')
-           OR (media_caption IS NOT NULL AND trim(media_caption) != '')
-           OR (media_ai_index IS NOT NULL AND trim(media_ai_index) != '')
-         )`;
-    const gate = this._indexEligibilitySql('m.chat_jid');
-    const select = `
-      SELECT m.id, m.message_id AS messageId, m.chat_jid AS chatJid, m.sender, m.text,
-             m.media_caption AS mediaCaption, m.media_ai_index AS mediaAiIndex, m.timestamp,
-             COALESCE(r.last_message_ts, m.timestamp) AS chat_last_ts
-      FROM messages m
-      LEFT JOIN chat_roster r ON r.tenant_id = m.tenant_id AND r.chat_jid = m.chat_jid
-      LEFT JOIN message_embeddings e
-        ON e.message_rowid = m.id AND e.model = ?
-      WHERE m.tenant_id = ?
-        ${sourceFilter}
-        AND ${gate.sql}
-        AND ${hasText}
-        AND e.message_rowid IS NULL
-    `;
-    const vis = sourceScope === 'all' ? this._visibilityOrderSql(waLive, 'm.chat_jid') : '';
-    const feed = this._feedOrderSql('m.chat_jid');
-    const recentOrder = Number(recentCutoffTs) > 0
-      ? 'CASE WHEN COALESCE(r.last_message_ts, m.timestamp) >= ? THEN 0 ELSE 1 END, '
-      : '';
-    const orderArgs = Number(recentCutoffTs) > 0 ? [Number(recentCutoffTs)] : [];
-    if (prio) {
-      return this._db.prepare(`
-        ${select}
-        ORDER BY CASE WHEN m.chat_jid = ? THEN 0 ELSE 1 END,
-                 ${vis}${feed}${recentOrder}COALESCE(r.last_message_ts, m.timestamp) DESC, m.timestamp DESC
-        LIMIT ?
-      `).all(model, t, ...gate.args, prio, ...orderArgs, n);
-    }
-    return this._db.prepare(`
-      ${select}
-      ORDER BY ${vis}${feed}${recentOrder}COALESCE(r.last_message_ts, m.timestamp) DESC, m.timestamp DESC
-      LIMIT ?
-    `).all(model, t, ...gate.args, ...orderArgs, n);
+    return this._db.transaction(() => {
+      let count = 0;
+      for (const row of rows) {
+        const { id, text, mediaCaption, mediaAiIndex } = row.job;
+        if (!this._embeddingSource.get(t, id, text, mediaCaption, mediaAiIndex)) continue;
+        this.upsertMessageEmbedding(row);
+        if (row.dim) count++;
+      }
+      return count;
+    }).immediate();
   }
 
   upsertMessageEmbedding({ messageRowid, model, dim, vector, sourceHash }) {
     const t = getCurrentTenantId();
-    this._db.prepare(`
+    this._upsertEmbedding ??= this._db.prepare(`
       INSERT INTO message_embeddings (message_rowid, tenant_id, model, dim, vector, source_hash)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(message_rowid) DO UPDATE SET
@@ -3364,7 +3367,8 @@ export default class Database {
         vector = excluded.vector,
         source_hash = excluded.source_hash,
         created_at = unixepoch()
-    `).run(messageRowid, t, model, dim, vector, sourceHash);
+    `);
+    this._upsertEmbedding.run(messageRowid, t, model, dim, vector, sourceHash);
   }
 
   iterateMessageEmbeddings(modelId, chatJid = null) {
@@ -3393,7 +3397,7 @@ export default class Database {
     const rows = this._db.prepare(`
       SELECT id, message_id AS messageId, chat_jid AS chatJid, chat_name AS chatName, sender, text,
              media_type AS mediaType, media_path AS mediaPath, media_caption AS mediaCaption,
-             media_ai_index AS mediaAiIndex, quoted_payload AS quotedPayload,
+             media_ai_index AS mediaAiIndex, quoted_payload AS quotedPayload, contact_payload AS contactPayload,
              media_index_status AS mediaIndexStatus, media_index_error AS mediaIndexError, timestamp
       FROM messages
       WHERE tenant_id = ? AND id IN (${placeholders})
@@ -3498,6 +3502,8 @@ export default class Database {
   }
 
   _toFtsQuery(query) {
+    const reference = referenceQuery(query);
+    if (reference) return `"${reference}"`;
     const STOP_WORDS = new Set([
       'a','an','the','is','are','was','were','be','been','being','have','has','had',
       'do','does','did','will','would','shall','should','may','might','must','can','could',
@@ -3514,7 +3520,7 @@ export default class Database {
       .replace(/\b(?:t\s*&\s*c|t\s+and\s+c|tnc|\btc\b)\b/gi, 'terms conditions')
       .replace(/(\d+)(rs|inr|rupees)\b/gi, '$1 $2')
       .replace(/\b(rs|inr)(\d+)/gi, '$1 $2')
-      .replace(/[^\w\s]/g, ' ')
+      .replace(/[^\p{L}\p{M}\p{N}_\s]/gu, ' ')
       .toLowerCase();
     const baseWords = rawNormalized
       .split(/\s+/)
@@ -3563,7 +3569,7 @@ export default class Database {
         expandedWords.add('document');
       }
     }
-    return [...expandedWords].map(w => (w.length >= 4 ? `"${w}" OR ${w}*` : `"${w}"`)).join(' OR ');
+    return [...expandedWords].map(w => (w.length >= 4 ? `"${w}" OR "${w}"*` : `"${w}"`)).join(' OR ');
   }
 
   searchSummaries(query, chatJid = null, limit = 10) {
@@ -3597,7 +3603,24 @@ export default class Database {
       chatFilterSql = `AND m.chat_jid IN (${ph})`;
       chatArgs = linkedJids;
     }
-    return this._db.prepare(`
+    // Repeated tool calls often ask for the same ranked candidates. Cache only
+    // ids/scores, scoped by tenant and linked JIDs. Detect writes from this
+    // connection and other processes, and never cache uncommitted results.
+    this._readDataVersion ??= this._db.prepare('PRAGMA data_version').pluck();
+    this._totalChanges ??= this._db.prepare('SELECT total_changes()').pluck();
+    const version = `${this._readDataVersion.get()}:${this._totalChanges.get()}`;
+    if (this._ftsVersion !== version) {
+      this._ftsVersion = version;
+      this._ftsHits = new Map();
+    }
+    const key = JSON.stringify([t, cleaned, chatArgs, safeLimit]);
+    const cacheable = !this._db.inTransaction && key.length <= 4096 && safeLimit <= 100;
+    const cached = cacheable && this._ftsHits.get(key);
+    if (cached) {
+      const ranks = new Map(cached.map(r => [r.id, r.rank]));
+      return this.getMessagesByRowIds([...ranks.keys()]).map(row => ({ ...row, rank: ranks.get(row.id) }));
+    }
+    const rows = this._db.prepare(`
       SELECT m.id, m.message_id AS messageId, m.chat_jid AS chatJid,
              m.chat_name AS chatName, m.sender, m.text,
              m.media_type AS mediaType, m.media_path AS mediaPath, m.media_caption AS mediaCaption,
@@ -3612,6 +3635,11 @@ export default class Database {
         ${chatFilterSql}
       ORDER BY rank LIMIT ?
     `).all(t, cleaned, ...chatArgs, safeLimit);
+    if (cacheable) {
+      if (this._ftsHits.size >= 64) this._ftsHits.delete(this._ftsHits.keys().next().value);
+      this._ftsHits.set(key, rows.map(({ id, rank }) => ({ id, rank })));
+    }
+    return rows;
   }
 
   /**

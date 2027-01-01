@@ -120,12 +120,14 @@ describe('Implicit feedback and self-improvement loop', () => {
         weight: 2.0,
       });
 
-      let capturedPrompt = '';
+      // Tier C also calls the provider for decomposition and final verification.
+      // Inspect the generation prompt, not whichever request happened to run last.
+      const prompts = [];
       const fakeProvider = {
         name: 'groq',
         model: 'llama-3.3-70b-versatile',
         chat: async (messages) => {
-          capturedPrompt = messages.map((m) => m.content).join('\n');
+          prompts.push(messages.map((m) => m.content).join('\n'));
           return 'The invoice total is 4500 INR [m1].';
         },
       };
@@ -141,7 +143,9 @@ describe('Implicit feedback and self-improvement loop', () => {
         .all();
       expect(negRows.length).toBe(1);
       expect(negRows[0].chat_jid).toBe('wrong@g.us');
-      expect(capturedPrompt).toContain('Learned affinity from past usage');
+      const generation = prompts.find(prompt => prompt.includes('Learned affinity from past usage'));
+      expect(generation).toContain('Vendor A');
+      expect(generation).toContain('Invoice total is 4500 INR for catering');
     } finally {
       db.close();
     }
