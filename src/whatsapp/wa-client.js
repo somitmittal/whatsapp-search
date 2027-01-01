@@ -314,6 +314,8 @@ export default class WaClient {
     this._pendingHistoryRows = 0;
     /** The idle timer fired while history rows were still draining. */
     this._finishSyncRequested = false;
+    /** Grace extensions already granted when `_finishSync` fires with WhatsApp progress < 100%. */
+    this._incompleteProgressExtensions = 0;
     this._destroyed     = false;
     this._pendingBatch  = [];
     this._flushTimer    = null;
@@ -337,6 +339,8 @@ export default class WaClient {
     this._recentOutboundMediaPaths = new Map();
     /** In-memory cache of media downloads that failed from CDN (avoids infinite background re-queue loops). */
     this._failedMediaDownloads = new Map();
+    /** Deferred videos that exceeded even the explicit 100 MiB cap (messageId -> chatJid) so they don't re-loop. */
+    this._skippedOversizeMediaIds = new Map();
     this._mediaDraining = false;
     /** Sidebar profile / group pictures. Filled newest-first and drained after history sync. */
     this._avatarQueue = [];
@@ -1251,6 +1255,7 @@ export default class WaClient {
     for (const queue of this._mediaQueues.values()) queue.length = 0;
     this._queuedMediaIds.clear();
     this._failedMediaDownloads.clear();
+    this._skippedOversizeMediaIds.clear();
     try { this._sock?.end?.(new Error('destroy')); } catch {}
     this._sock = null;
     this._setState('DISCONNECTED', 'Stopped');
@@ -1464,6 +1469,11 @@ export default class WaClient {
         // No socket means no history is arriving. Reopen the indexing gate for the whole
         // disconnect / reconnect-backoff window; `connection: 'open'` closes it again.
         this._historySyncStarted = false;
+        this._incompleteProgressExtensions = 0;
+        // Cancel the idle timer so a mid-sync disconnect cannot fire `_finishSync()`
+        // and permanently lock `initialHistorySyncDone: true` while waiting to reconnect.
+        clearTimeout(this._syncDoneTimer);
+        this._syncDoneTimer = null;
         clearTimeout(this._reconnectTimer);
         this._reconnectTimer = null;
         if (this._suppressReconnectOnce) {
@@ -1531,8 +1541,8 @@ export default class WaClient {
         this._avatarQueue = [];
         this._avatarQueued = new Set();
         this._historySyncStarted = true;
-        this._pendingHistoryRows = 0;
         this._finishSyncRequested = false;
+        this._incompleteProgressExtensions = 0;
         this._totalMsgs = 0;
         this._historyEventsSeen = 0;
         this._historyProgress = null;
@@ -1727,6 +1737,7 @@ export default class WaClient {
       }
 
       this._historyEventsSeen = (this._historyEventsSeen || 0) + 1;
+      this._incompleteProgressExtensions = 0;
       const onceCfg = loadCfg(this._configFile);
       if (onceCfg.acceptHistoryOnce) {
         const next = { ...onceCfg };
@@ -2657,7 +2668,13 @@ export default class WaClient {
           chunk = keep;
           skippedOld += skipped;
         }
-        if (chunk.length) this._onMessages?.(chunk);
+        if (chunk.length) {
+          try {
+            this._onMessages?.(chunk);
+          } catch (err) {
+            console.warn('[WA] History chunk insert failed:', err?.message || err);
+          }
+        }
       } finally {
         this._pendingHistoryRows = Math.max(0, this._pendingHistoryRows - slice.length);
       }
@@ -2748,6 +2765,21 @@ export default class WaClient {
     }
 
     const cfg = loadCfg(this._configFile);
+    const progressIncomplete = Boolean(
+      this._acceptPhoneHistorySync
+      && this._historyProgress != null
+      && this._historyProgress < 100,
+    );
+    if (progressIncomplete && this._incompleteProgressExtensions < 3) {
+      this._incompleteProgressExtensions += 1;
+      const waitMs = Math.max(config.waSyncDoneDelayMs, 45_000);
+      console.log(
+        `[WA] History sync at ${this._historyProgress}% — waiting ${Math.round(waitMs / 1000)}s before finishing (${this._incompleteProgressExtensions}/3)`,
+      );
+      this._armSyncDoneTimer(waitMs);
+      return;
+    }
+
     const emptyAccept = this._acceptPhoneHistorySync
       && this._totalMsgs === 0
       && !(this._historyEventsSeen > 0);
@@ -2762,11 +2794,16 @@ export default class WaClient {
     }
 
     this._historyDone = true;
+    this._incompleteProgressExtensions = 0;
     this._acceptPhoneHistorySync = false;
     if (!cfg.initialHistorySyncDone) {
-      // Only lock out future FULL requireFullSync once we actually saw sync traffic or messages.
-      // Steady reconnects still accept RECENT (WA Web style).
-      if (this._totalMsgs > 0 || (this._historyEventsSeen || 0) > 0) {
+      // Only lock out future FULL requireFullSync once we actually saw sync traffic or messages
+      // and WhatsApp did not leave progress below 100%. Steady reconnects still accept RECENT.
+      if (progressIncomplete) {
+        console.warn(
+          `[WA] Sync stopped at ${this._historyProgress}% — leaving initialHistorySyncDone clear so next sync can continue`,
+        );
+      } else if (this._totalMsgs > 0 || (this._historyEventsSeen || 0) > 0) {
         const next = { ...cfg, initialHistorySyncDone: true };
         delete next.initialHistorySyncInProgress;
         saveCfg(this._configFile, next);
@@ -2783,10 +2820,10 @@ export default class WaClient {
     this._setState('READY', `${this._totalMsgs.toLocaleString()} messages ready`);
     this._sortDeferredMediaQueue();
     // Re-queue pending media stubs from SQLite for background CDN drain.
-    // Constrain to recent messages so history sync does not re-queue years of expired CDN links.
-    // allowPhoneReupload remains false so this only fetches from CDN and never pings the phone.
-    const recentSinceTs = Math.floor(Date.now() / 1000)
-      - (config.liveRecentWindowDays * 24 * 60 * 60);
+    // Cover a 30-day CDN window (not just the 5-day priority window) while keeping
+    // allowPhoneReupload false so this only fetches from CDN and never pings the phone.
+    const cdnWindowDays = Math.max(config.liveRecentWindowDays || 5, 30);
+    const recentSinceTs = Math.floor(Date.now() / 1000) - (cdnWindowDays * 24 * 60 * 60);
     this._requeuePersistedPendingMedia(null, null, { sinceTs: recentSinceTs });
     void this._drainMediaQueue();
     try { this._onHistorySyncComplete?.(); } catch (e) {
@@ -3380,10 +3417,16 @@ export default class WaClient {
     if (jid) this._pushPriorityMediaChat(jid);
     if (jid && allowPhoneReupload) this._phoneReuploadChatJids.add(jid);
     if (mid && allowPhoneReupload) this._retryMediaIds.add(mid);
-    if (mid) this._failedMediaDownloads.delete(mid);
+    if (mid) {
+      this._failedMediaDownloads.delete(mid);
+      this._skippedOversizeMediaIds.delete(mid);
+    }
     if (jid && allowPhoneReupload) {
       for (const [failedMid, meta] of this._failedMediaDownloads.entries()) {
         if (meta?.chatJid === jid) this._failedMediaDownloads.delete(failedMid);
+      }
+      for (const [skipMid, skipJid] of this._skippedOversizeMediaIds.entries()) {
+        if (skipJid === jid) this._skippedOversizeMediaIds.delete(skipMid);
       }
     }
     const sinceTs = recentOnly && !mid
@@ -3481,10 +3524,11 @@ export default class WaClient {
     if (!this._deferredLargeVideosQueue) this._deferredLargeVideosQueue = [];
     if (!this._deferredLargeVideosQueue.length) {
       try {
-        const rows = this._onLoadDeferredLargeVideos(null, 15) || [];
+        const rows = this._onLoadDeferredLargeVideos(null, 50) || [];
         for (const item of rows) {
           if (!item?.msg?.key || !item?.row?.messageId) continue;
-          if (this._queuedMediaIds.has(item.row.messageId)) continue;
+          const mid = String(item.row.messageId);
+          if (this._queuedMediaIds.has(mid) || this._skippedOversizeMediaIds.has(mid)) continue;
           this._deferredLargeVideosQueue.push(item);
         }
       } catch (e) {
@@ -3493,8 +3537,9 @@ export default class WaClient {
     }
     while (this._deferredLargeVideosQueue.length) {
       const item = this._deferredLargeVideosQueue.shift();
-      if (item?.row?.messageId) {
-        this._queuedMediaIds.add(item.row.messageId);
+      const mid = item?.row?.messageId ? String(item.row.messageId) : '';
+      if (mid && !this._skippedOversizeMediaIds.has(mid)) {
+        this._queuedMediaIds.add(mid);
         // Clear terminal sentinel in DB so mediaNeedsDownload passes, and set explicit flag
         this._onClearDeferredVideoPath?.(item.row.chatJid, item.row.messageId);
         item.row.mediaPath = null;
@@ -3506,13 +3551,14 @@ export default class WaClient {
   }
 
   async _mediaDrainWorker() {
-    while (!this._destroyed) {
+    while (!this._destroyed && this._sock) {
       const item = this._takeNextMediaQueueItem();
       if (!item) return;
       const { msg, row, isDeferredLargeVideo } = item;
       let settledPath = null;
       let claimed = false;
       let reportOutcome = false;
+      let requeuedForDisconnect = false;
       try {
         claimed = typeof this._onClaimMediaDownload === 'function'
           ? Boolean(this._onClaimMediaDownload(row.messageId))
@@ -3520,6 +3566,15 @@ export default class WaClient {
         if (!claimed) continue;
         // On-demand history re-delivers messages whose file we may already have.
         if (this._onMediaNeedsDownload?.(row.messageId) === false) continue;
+        if (!this._sock) {
+          // Socket dropped mid-loop; put item back so reconnect drains it instead of discarding.
+          const queue = this._mediaQueues.get(row.mediaType);
+          if (queue) {
+            queue.unshift(item);
+            requeuedForDisconnect = true;
+          }
+          return;
+        }
         reportOutcome = true;
         const allowPhoneReupload = this._phoneReuploadChatJids.has(row.chatJid)
           || Boolean(row.messageId && this._retryMediaIds.has(row.messageId));
@@ -3533,8 +3588,11 @@ export default class WaClient {
         if (settledPath && !isTerminalMediaPath(settledPath) && row.messageId) {
           this._failedMediaDownloads.delete(String(row.messageId));
         }
+        if (settledPath === MEDIA_TOO_LARGE_PATH && isDeferredLargeVideo && row.messageId) {
+          this._skippedOversizeMediaIds.set(String(row.messageId), row.chatJid);
+        }
       } finally {
-        if (row.messageId) {
+        if (row.messageId && !requeuedForDisconnect) {
           this._queuedMediaIds.delete(row.messageId);
           this._retryMediaIds.delete(row.messageId);
         }
@@ -3566,7 +3624,7 @@ export default class WaClient {
       await Promise.all(Array.from({ length: workers }, () => this._mediaDrainWorker()));
     } finally {
       this._mediaDraining = false;
-      if (this._historyDone && this._mediaQueueLength() && !this._destroyed) {
+      if (this._historyDone && this._mediaQueueLength() && !this._destroyed && this._sock) {
         restarted = true;
         this._drainMediaQueue().catch(() => {});
       }
