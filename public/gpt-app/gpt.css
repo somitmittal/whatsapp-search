@@ -205,6 +205,49 @@ button { font: inherit; color: inherit; }
 .gpt-trial-chip:hover { filter: brightness(1.03); }
 .gpt-trial-chip.expired { background: #fff3cd; color: #856404; border-color: #f3d98b; }
 .gpt-trial-chip.pro { background: color-mix(in srgb, var(--accent) 18%, var(--panel)); }
+.gpt-update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 14px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--fg);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  flex-shrink: 0;
+}
+.gpt-update-banner[hidden] { display: none !important; }
+.gpt-update-banner.error {
+  background: color-mix(in srgb, var(--danger, #c23b4a) 10%, var(--panel));
+  border-bottom-color: color-mix(in srgb, var(--danger, #c23b4a) 32%, var(--line));
+}
+.gpt-update-banner-text { margin: 0; font-size: 13px; line-height: 1.4; flex: 1; min-width: 0; font-weight: 500; }
+.gpt-update-banner-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.gpt-update-banner-btn {
+  border: 0; border-radius: 8px; padding: 5px 12px; cursor: pointer;
+  background: var(--accent); color: #fff; font: inherit; font-size: 12.5px; font-weight: 600;
+}
+.gpt-update-banner-btn:hover { filter: brightness(1.06); }
+.gpt-update-banner-btn[hidden], .gpt-update-banner-link[hidden] { display: none !important; }
+.gpt-update-banner-link {
+  border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  background: var(--panel); color: var(--fg); font: inherit; font-size: 12.5px; font-weight: 500;
+}
+.gpt-update-banner-link:hover { background: var(--panel-2); }
+.gpt-update-banner-dismiss {
+  width: 28px; height: 28px; border: 0; border-radius: 7px; background: transparent;
+  color: inherit; cursor: pointer; font-size: 18px; line-height: 1;
+}
+.gpt-update-banner-dismiss:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+#gpt-settings-btn { position: relative; }
+#gpt-settings-btn.has-update::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--panel-2, var(--bg));
+}
 .gpt-trial-nudge {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 14px; background: color-mix(in srgb, var(--accent) 10%, var(--panel-2));

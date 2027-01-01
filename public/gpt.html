@@ -82,6 +82,16 @@
     <div class="pb-bar"><div class="pb-fill" id="pb-fill"></div></div>
   </div>
 
+  <div class="gpt-update-banner" id="gpt-update-banner" role="status" aria-live="polite" hidden>
+    <p class="gpt-update-banner-text" id="gpt-update-banner-text"></p>
+    <div class="gpt-update-banner-actions">
+      <button type="button" class="gpt-update-banner-btn" id="gpt-update-banner-download" hidden>Download</button>
+      <button type="button" class="gpt-update-banner-btn" id="gpt-update-banner-install" hidden>Restart &amp; install</button>
+      <button type="button" class="gpt-update-banner-link" id="gpt-update-banner-releases" hidden>Releases</button>
+      <button type="button" class="gpt-update-banner-dismiss" id="gpt-update-banner-dismiss" aria-label="Dismiss update notification">×</button>
+    </div>
+  </div>
+
   <div class="gpt-trial-nudge" id="gpt-trial-nudge" role="status" hidden>
     <p class="gpt-trial-nudge-text" id="gpt-trial-nudge-text"></p>
     <div class="gpt-trial-nudge-actions">

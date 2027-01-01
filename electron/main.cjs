@@ -7,6 +7,7 @@ const {
   BrowserWindow,
   shell,
   dialog,
+  Notification,
   session,
   powerMonitor,
   powerSaveBlocker,
@@ -29,6 +30,12 @@ const {
   resolveDownloadedZip,
   installAdHocMacUpdate,
 } = require('./mac-adhoc-install.cjs');
+const {
+  isNewerUpdateVersion,
+  normalizeUpdaterBroadcast,
+  formatUpdateNotification,
+  shouldSendUpdateNotification,
+} = require('./updater-helpers.cjs');
 
 const APP_NAME = 'Searchable';
 const APP_ROOT = resolveAppRoot(__dirname);
@@ -366,11 +373,46 @@ let autoUpdaterRef = null;
 let autoUpdaterLoadError = null;
 /** @type {object | null} */
 let updateDownloadedInfo = null;
+/** Last updater state broadcast so reloaded renderers can hydrate immediately. */
+let lastUpdaterState = null;
+/** Deduplicate OS notifications per status+version across periodic re-checks. */
+const notifiedUpdateKeys = new Set();
 
 function broadcastUpdater(payload) {
-  const body = { ...payload, currentVersion: app.getVersion() };
+  const body = normalizeUpdaterBroadcast(payload, app.getVersion());
+  lastUpdaterState = body;
   for (const win of BrowserWindow.getAllWindows()) {
     try { win.webContents.send('desktop:updater', body); } catch { /* ignore */ }
+  }
+}
+
+function notifyUpdateOS(status, version) {
+  const key = shouldSendUpdateNotification(status, version, notifiedUpdateKeys);
+  if (!key) return false;
+  const content = formatUpdateNotification(status, version);
+  if (!content) return false;
+  try {
+    if (!Notification || typeof Notification.isSupported !== 'function' || !Notification.isSupported()) {
+      return false;
+    }
+    notifiedUpdateKeys.add(key);
+    const notification = new Notification({
+      title: content.title,
+      body: content.body,
+      silent: false,
+    });
+    notification.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+    notification.show();
+    return true;
+  } catch (err) {
+    console.warn('[Desktop] update notification failed:', err?.message || err);
+    return false;
   }
 }
 
@@ -396,6 +438,9 @@ function sameUpdateVersion(a, b) {
  */
 function setupAutoUpdater() {
   ipcMain.handle('desktop:get-version', () => app.getVersion());
+  ipcMain.handle('desktop:get-updater-state', () => {
+    return lastUpdaterState || { status: 'idle', currentVersion: app.getVersion() };
+  });
   ipcMain.handle('desktop:open-releases', async () => {
     await shell.openExternal('https://github.com/somitmittal/whatsapp-search/releases/latest');
     return { ok: true };
@@ -412,7 +457,8 @@ function setupAutoUpdater() {
       broadcastUpdater({ status: 'checking' });
       const result = await autoUpdaterRef.checkForUpdates();
       const updateInfo = result?.updateInfo || null;
-      const isUpdateAvailable = result?.isUpdateAvailable === true;
+      const isUpdateAvailable = result?.isUpdateAvailable === true
+        && (!updateInfo?.version || isNewerUpdateVersion(updateInfo.version, app.getVersion()));
       const downloadedVersion = updateDownloadedInfo?.version;
       // Already downloaded this (or any) update — keep "restart to install", don't re-offer Download.
       if (
@@ -524,6 +570,7 @@ function setupAutoUpdater() {
   // Manual: check → notify → user downloads → user installs.
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.allowDowngrade = false;
   autoUpdater.on('error', (err) => {
     const message = err?.message || String(err);
     // ShipIt signature failures are expected on ad-hoc builds if something still hits native updater.
@@ -544,11 +591,16 @@ function setupAutoUpdater() {
   });
   autoUpdater.on('update-available', (info) => {
     console.log('[Desktop] update available:', info?.version);
+    if (info?.version && !isNewerUpdateVersion(info.version, app.getVersion())) {
+      broadcastUpdater({ status: 'up-to-date', version: app.getVersion() });
+      return;
+    }
     if (updateDownloadedInfo && sameUpdateVersion(updateDownloadedInfo.version, info?.version)) {
       broadcastUpdater({ status: 'downloaded', version: info?.version });
       return;
     }
     broadcastUpdater({ status: 'available', version: info?.version });
+    notifyUpdateOS('available', info?.version);
   });
   autoUpdater.on('update-not-available', () => {
     updateDownloadedInfo = null;
@@ -561,6 +613,7 @@ function setupAutoUpdater() {
     updateDownloadedInfo = info || {};
     const version = info?.version || 'a new version';
     broadcastUpdater({ status: 'downloaded', version });
+    notifyUpdateOS('downloaded', info?.version || '');
   });
 
   const runCheck = () => {
@@ -568,6 +621,8 @@ function setupAutoUpdater() {
     if (updateDownloadedInfo) return;
     autoUpdater.checkForUpdates().catch((err) => {
       console.warn('[Desktop] checkForUpdates:', err?.message || err);
+      // Keep an existing "available" notice visible if a later background check fails offline.
+      if (lastUpdaterState?.status === 'available') return;
       broadcastUpdater({ status: 'error', message: err?.message || err });
     });
   };
